@@ -12,7 +12,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var barController: BarWindowController?
     private var statusItem: NSStatusItem?
-    private var pauseMenuItem: NSMenuItem?
     private var settingsWindow: NSWindow?
     private var previewWindow: NSWindow?
     private var previewedItemID: UUID?
@@ -184,35 +183,50 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusItemIcon(item)
+        item.button?.target = self
+        item.button?.action = #selector(statusItemClicked)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        statusItem = item
+    }
+
+    /// A left click toggles the bar; a right or Control-click opens the menu.
+    /// A status item with a permanent `menu` never sends its action, so the
+    /// menu is attached only for the duration of this click. `performClick`
+    /// runs the menu's tracking loop and returns once it closes.
+    @objc private func statusItemClicked() {
+        guard let item = statusItem else { return }
+        let event = NSApp.currentEvent
+        guard event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true else {
+            toggleBar()
+            return
+        }
+        item.menu = makeStatusMenu()
+        item.button?.performClick(nil)
+        item.menu = nil
+    }
+
+    /// Built per click, so the pause title, the hotkey, and the language are
+    /// always current.
+    private func makeStatusMenu() -> NSMenu {
         let menu = NSMenu()
         menu.addItem(withTitle: L("Open Pesty   %@", Settings.shared.hotkeyDisplay),
                      action: #selector(menuOpen), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: L("Settings…"), action: #selector(menuSettings), keyEquivalent: ",").target = self
-        let pause = menu.addItem(withTitle: L("Pause Pesty"), action: #selector(menuTogglePause), keyEquivalent: "")
-        pause.target = self
-        pauseMenuItem = pause
+        menu.addItem(withTitle: monitor.isPaused ? L("Resume Pesty") : L("Pause Pesty"),
+                     action: #selector(menuTogglePause), keyEquivalent: "").target = self
         menu.addItem(withTitle: L("Clear History"), action: #selector(menuClear), keyEquivalent: "").target = self
         menu.addItem(.separator())
-        let about = menu.addItem(withTitle: L("About Pesty"), action: #selector(menuAbout), keyEquivalent: "")
-        about.target = self
+        menu.addItem(withTitle: L("About Pesty"), action: #selector(menuAbout), keyEquivalent: "").target = self
         menu.addItem(withTitle: L("Quit Pesty"), action: #selector(menuQuit), keyEquivalent: "q").target = self
-        item.menu = menu
-        statusItem = item
+        return menu
     }
 
     /// AppKit surfaces (menus, status item, window titles) are built once and do
     /// not observe `Localization`, so a language change rebuilds them by hand.
     @objc private func languageDidChange() {
         installMainMenu()
-        if statusItem != nil {
-            if let item = statusItem {
-                NSStatusBar.system.removeStatusItem(item)
-            }
-            statusItem = nil
-            pauseMenuItem = nil
-            if Settings.shared.showMenuBarIcon { setupStatusItem() }
-        }
+        if let item = statusItem { updateStatusItemIcon(item) }
         if let win = settingsWindow {
             win.title = L("Pesty Settings")
         }
@@ -240,7 +254,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func togglePestyPause() {
         monitor.togglePause()
-        pauseMenuItem?.title = monitor.isPaused ? L("Resume Pesty") : L("Pause Pesty")
         if let item = statusItem { updateStatusItemIcon(item) }
     }
 

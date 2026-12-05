@@ -58,7 +58,7 @@ brew install --cask momenbasel/pesty/pesty
 
 1. Download `Pesty-x.y.z.dmg` from the [latest release](https://github.com/momenbasel/pesty/releases/latest).
 2. Open the DMG and drag **Pesty** to **Applications**.
-3. Launch Pesty. It lives in your menu bar.
+3. Launch Pesty. It lives in your menu bar: click the icon to open the strip, right-click it for the menu.
 
 The build is signed with a Developer ID and notarized by Apple, so it opens without Gatekeeper warnings.
 

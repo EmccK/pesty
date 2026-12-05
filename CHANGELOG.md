@@ -33,6 +33,9 @@ All notable changes to Pesty are documented here. The format is based on
   both. Retention pruning stays local, as its setting promises.
 
 ### Changed
+- Clicking the menu-bar icon opens the bar; right-click or Control-click it
+  for the menu. The menu is built per click, so its pause title and shortcut
+  stay current.
 - Deleting or clearing many clips scans the remaining clips once instead of
   once per removed clip.
 - Moving the selection repaints the two cards whose selection changed, rather
