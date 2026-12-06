@@ -1,8 +1,8 @@
 import XCTest
 @testable import Pesty
 
-/// The strip reads a clip's title, search haystack, band timestamp and band
-/// color many times per second. These tests pin the cached values to the same
+/// The strip reads a clip's title, search haystack and band color many times
+/// per second. These tests pin the cached values to the same
 /// answers the old computed properties produced, and pin the refresh points so
 /// a later edit cannot silently leave a card showing stale metadata.
 final class ClipItemDerivedStateTests: XCTestCase {
@@ -34,28 +34,24 @@ final class ClipItemDerivedStateTests: XCTestCase {
         XCTAssertTrue(item.searchTextLowercased.contains("renamed"))
     }
 
-    func testPromotedClipRefreshesItsAgeAndSearchIndex() {
+    func testPromotedClipRefreshesItsSearchIndex() {
         var item = ClipItem(type: .text, text: "old", createdAt: Date(timeIntervalSince1970: 0))
-        let stale = item.cachedRelativeDate
 
         item.text = "brand new content"
         item.createdAt = Date()
         item.refreshDerivedState()
 
-        XCTAssertNotEqual(item.cachedRelativeDate, stale)
         XCTAssertEqual(item.searchTextLowercased, "brand new content")
     }
 
-    func testRefreshRelativeDateMovesTheAgeForward() {
+    func testAgeIsWordedRelativeToTheMomentTheBarOpened() {
         let created = Date()
-        var item = ClipItem(type: .text, text: "fresh", createdAt: created)
-        XCTAssertEqual(item.cachedRelativeDate, L("Just now"))
 
-        let later = created.addingTimeInterval(300)
-        item.refreshRelativeDate(now: later)
-
-        XCTAssertEqual(item.cachedRelativeDate, ClipItem.relativeDate(for: created, now: later))
-        XCTAssertNotEqual(item.cachedRelativeDate, L("Just now"))
+        XCTAssertEqual(ClipItem.relativeDate(for: created, now: created), L("Just now"))
+        // A clip captured while the bar is already open is newer than the
+        // moment the bar was prepared.
+        XCTAssertEqual(ClipItem.relativeDate(for: created, now: created.addingTimeInterval(-3)), L("Just now"))
+        XCTAssertNotEqual(ClipItem.relativeDate(for: created, now: created.addingTimeInterval(300)), L("Just now"))
     }
 
     func testCachedStateSurvivesPersistence() throws {

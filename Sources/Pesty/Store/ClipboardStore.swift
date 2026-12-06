@@ -92,6 +92,11 @@ final class ClipboardStore {
     /// usually already selected and `onChange` never fires for equal values.
     private(set) var barPresentationToken = 0
 
+    /// When the bar was last prepared for showing. A card's age is worded
+    /// relative to this, so opening the bar brings every age up to date by
+    /// changing one value instead of rewriting the clips.
+    private(set) var presentationDate = Date()
+
     private var storeURL: URL
     private var imagesDir: URL
     private var blobsDir: URL
@@ -894,22 +899,12 @@ final class ClipboardStore {
 
     func prepareForBarPresentation() {
         applyRetentionPolicy()
-        refreshVisibleAges()
+        presentationDate = Date()
         clearMultiSelection()
         barPresentationToken &+= 1
         selectFirst()
         refreshSelectionFlags()
         warmPreviews()
-    }
-
-    /// A band's age is cached at capture, so without this every clip copied in
-    /// this session kept reading "Just now" until its content changed.
-    /// ponytail: the 64 newest cards only. Formatting all 5000 costs 40 ms,
-    /// and this runs on the hotkey path.
-    private func refreshVisibleAges() {
-        let now = Date()
-        let indices = visibleIDs.prefix(64).compactMap { itemIndex(of: $0) }
-        for index in indices { items[index].refreshRelativeDate(now: now) }
     }
 
     private func warmPreviews() {

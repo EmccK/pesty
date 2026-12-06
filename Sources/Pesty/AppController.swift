@@ -62,6 +62,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // costs a few milliseconds per app on the main thread. Do it here, one
         // app per turn, rather than during the first bar presentation.
         AppIconProvider.warmCache(for: store.items.compactMap(\.sourceBundleID))
+        prewarmBar()
 
         if let notice = store.launchNotice {
             copyToast.show(message: notice, symbol: "exclamationmark.triangle.fill", linger: 8)
@@ -351,6 +352,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             previousApp = front
             lastActiveApp = front
         }
+        // A show that catches the bar on its way down only turns it round, the
+        // way Paste's does: the close never landed, so the bar comes back as
+        // it was instead of being put back to its opening state.
+        if barController?.isHiding != true { resetBarState() }
+
+        // Rebuild if the panel was ever torn down - a nil window is another way the
+        // bar silently stops appearing.
+        if barController == nil || barController?.window == nil {
+            barController = BarWindowController()
+        }
+        barController?.show()
+        startKeyMonitor()
+    }
+
+    /// Puts the bar back the way it opens: history, no query, the newest clip
+    /// selected, the strip at its start.
+    private func resetBarState() {
         // The panel keeps its first responder across orderOut, so a field
         // left focused by a hide mid-search would otherwise own the next
         // presentation's keys: Return would not paste and arrows would move
@@ -360,14 +378,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.searchText = ""
         store.source = .history
         store.prepareForBarPresentation()
+    }
 
-        // Rebuild if the panel was ever torn down - a nil window is another way the
-        // bar silently stops appearing.
-        if barController == nil || barController?.window == nil {
-            barController = BarWindowController()
-        }
-        barController?.show()
-        startKeyMonitor()
+    /// Builds the bar and lays it out before anyone has asked for it. Building
+    /// the strip takes over a tenth of a second, which used to be spent
+    /// between the first hotkey press and the bar appearing.
+    private func prewarmBar() {
+        guard barController == nil else { return }
+        barController = BarWindowController()
+        barController?.layoutHidden()
+    }
+
+    /// Called once the bar is off screen. The reset is done now, and laid out
+    /// now, so that the next hotkey press finds the strip already in the state
+    /// it opens in and has nothing left to do but slide it up.
+    func barDidHide() {
+        resetBarState()
+        barController?.layoutHidden()
     }
 
     func hideBar() {

@@ -7,6 +7,18 @@ All notable changes to Pesty are documented here. The format is based on
 ## [Unreleased]
 
 ### Fixed
+- Scrolling the strip no longer drops frames while the pointer rests on the
+  bar. AppKit re-set the arrow cursor on every frame of a scroll, and with the
+  pointer enlarged in Accessibility settings each of those took a whole frame;
+  the bar now drops the request when the arrow is already showing.
+- Walking the strip with the arrow keys keeps its frame rate. The selection
+  ring, the hover outline and the card shadow are layers behind the card
+  instead of SwiftUI shapes, so a selection or hover change no longer redraws
+  the card. A held arrow key used to run at less than half the display's
+  rate.
+- Cards no longer flicker through their hover state as they scroll past a
+  resting pointer. Hover is worked out from where the pointer is, and is left
+  alone until the strip has stopped.
 - Clips deleted, cleared, or aged out of history now take their stored text
   body with them. Earlier builds wrote every text clip's body to a sidecar
   file and only ever deleted the image, RTF and HTML ones, so deleted content
@@ -33,6 +45,23 @@ All notable changes to Pesty are documented here. The format is based on
   both. Retention pruning stays local, as its setting promises.
 
 ### Changed
+- The bar opens and closes with Paste's own transition: 0.15 s up on
+  `cubic-bezier(0.2, 0.8, 0.2, 1)`, 0.2 s down on ease-in-ease-out, where it
+  used to take 0.22 s up on a plain ease-out. The slide is run by Core
+  Animation instead of a per-frame timer, it starts once the window server
+  has the panel on screen so that none of it is spent before the bar can be
+  seen, and a transition that interrupts another starts from where the bar is
+  on screen, in the same fixed time as Paste's. Reopening the bar while it is
+  still closing brings it back as it was, rather than reset to the start of
+  history.
+- The bar is built at launch and kept laid out while it is hidden, so a hotkey
+  press has little left to do: the panel is handed to the window server after
+  about 25 ms instead of 30-55 ms, and the first press after launch no longer
+  waits for the strip to be built.
+- A plain mouse wheel scrolls the strip with the system's smooth scrolling.
+  A notch is turned onto the strip's axis and handed to the scroll view,
+  instead of the strip being jumped 24 pt at a time. Trackpads, and wheels
+  smoothed by a utility such as Mos, still move the strip directly.
 - Clicking the menu-bar icon opens the bar; right-click or Control-click it
   for the menu. The menu is built per click, so its pause title and shortcut
   stay current.

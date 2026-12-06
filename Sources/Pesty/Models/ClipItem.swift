@@ -52,10 +52,10 @@ struct ClipItem: Identifiable, Codable, Equatable {
     // MARK: - Derived, cache-only state
     //
     // Everything below is computed once per content change instead of on every
-    // render. The strip re-evaluates a card's body for selection, hover, and
-    // every scroll-driven size pass, and each of these used to rebuild strings
-    // (displayTitle, searchableText, metaLeft, the relative timestamp) or cache
-    // dictionaries (pinboard lookups) on every one of those passes.
+    // render. The strip re-evaluates a card's body on every scroll-driven size
+    // pass, and each of these used to rebuild strings (displayTitle,
+    // searchableText, metaLeft) or cache dictionaries (pinboard lookups) on
+    // every one of those passes.
 
     // Derived fields stay out of the file and out of `==`. Decode rebuilds them.
     // ponytail: search covers the first 2048 characters and the card shows the
@@ -69,10 +69,6 @@ struct ClipItem: Identifiable, Codable, Equatable {
     private(set) var searchTextLowercased: String = ""
     /// `displayTitle` as last computed, including the localized fallbacks.
     private(set) var cachedDisplayTitle: String = ""
-    /// The band's relative timestamp, resolved at the moment the clip was
-    /// recorded. The band shows the clip's age, so recomputing it per render
-    /// bought nothing but a `RelativeDateTimeFormatter` allocation.
-    private(set) var cachedRelativeDate: String = ""
     /// What the card body draws. `lineLimit` still lays out the whole string.
     private(set) var cachedPreviewText: String = ""
     /// Dedup key. Not cryptographic; collisions confirm with `sameContent`.
@@ -127,15 +123,11 @@ struct ClipItem: Identifiable, Codable, Equatable {
     var charCount: Int { textCount }
 
     /// Recomputes the cache-only fields. Call after mutating anything they read.
-    ///
-    /// `createdAt` is stamped in so a promoted clip (same content, new copy
-    /// time) also refreshes its band timestamp. `nonisolated` because decoding
-    /// runs off the main actor.
-    nonisolated mutating func refreshDerivedState(now: Date = Date()) {
+    /// `nonisolated` because decoding runs off the main actor.
+    nonisolated mutating func refreshDerivedState() {
         let source = text ?? textPrefix
         searchTextLowercased = Self.searchHaystack(for: self, text: source)
         cachedDisplayTitle = computeDisplayTitle()
-        cachedRelativeDate = Self.relativeDate(for: createdAt, now: now)
         cachedPreviewText = Self.previewText(source)
         // A spilled clip has no full text in memory. Rehashing would hash the
         // prefix and collapse distinct pastes that share a head.
@@ -259,11 +251,6 @@ struct ClipItem: Identifiable, Codable, Equatable {
 
     /// Every file on disk this clip points at.
     var ownedFileNames: [String] { blobFileNames + (imageFileName.map { [$0] } ?? []) }
-
-    /// The band's age is cached at capture; the bar refreshes it on show.
-    mutating func refreshRelativeDate(now: Date = Date()) {
-        cachedRelativeDate = Self.relativeDate(for: createdAt, now: now)
-    }
 
     func sameContent(as other: ClipItem) -> Bool {
         guard type == other.type else { return false }

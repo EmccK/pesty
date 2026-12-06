@@ -323,12 +323,10 @@ struct BarView: View {
                         ForEach(store.visibleItems, id: \.id) { item in
                             ClipCardView(item: item, side: side)
                                 .id(item.id)
-                                .background {
-                                    // AppKit probe the click router reads at
-                                    // mouse-down, so a scrolled card still
-                                    // reports where it is now.
-                                    CardSlotReporter(id: item.id)
-                                }
+                                // Shadow, selection ring and hover outline,
+                                // and the rectangle the click router reads at
+                                // mouse-down.
+                                .background { CardBackdrop(id: item.id) }
                                 .transition(.asymmetric(
                                     insertion: .scale(scale: 0.92).combined(with: .opacity),
                                     removal: .opacity))

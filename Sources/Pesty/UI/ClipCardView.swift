@@ -8,13 +8,8 @@ struct ClipCardView: View {
     /// shrinks with the bar the same way Paste's do.
     let side: CGFloat
 
-    /// Read from the store rather than passed in by the strip: the strip's own
-    /// body then stays out of the selection path, and only the card whose flag
-    /// flipped invalidates.
-    private var selected: Bool { store.selectionFlag(for: item.id).isSelected }
     private var index: Int { store.visibleIndex(of: item.id) }
 
-    @State private var hovering = false
     @State private var preview: NSImage?
     @State private var previewFailed = false
     @State private var fileInfo: ClipPreviewProvider.FileInfo?
@@ -48,8 +43,8 @@ struct ClipCardView: View {
     /// The card's own face: band, content, rounded corners. Shared by `body` and
     /// by the drag preview so a change to the surface cannot land in one and
     /// miss the other. Everything that belongs to the *view* rather than the
-    /// card - the selection ring, the shadow, the hover stroke - is applied
-    /// outside this.
+    /// card - the selection ring, the shadow, the hover stroke - is drawn
+    /// behind it by `CardBackdrop`.
     private var cardSurface: some View {
         VStack(spacing: 0) {
             band
@@ -62,57 +57,7 @@ struct ClipCardView: View {
 
     var body: some View {
         cardSurface
-        .background {
-            // Paste's selection is a capsule behind the card, not a halo: the
-            // card sits inside 4 pt of accent color.
-            if selected {
-                RoundedRectangle(
-                    cornerRadius: Theme.cardCorner + Theme.selectedCardRing,
-                    style: .continuous
-                )
-                .fill(Theme.selection)
-                .padding(-Theme.selectedCardRing)
-            }
-        }
-        // The drop shadow belongs to a plain opaque shape, not to the card
-        // itself. Blurring the card means an offscreen pass over its text,
-        // image, band and ring for every card on screen; a filled rounded
-        // rectangle is something Core Animation can cache. The silhouette is
-        // the same either way: the card's own rounded rect when idle, and the
-        // ring's outer rect when selected, which is exactly the card grown by
-        // the ring's width with the matching corner radius.
-        .background {
-            RoundedRectangle(
-                cornerRadius: Theme.cardCorner + (selected ? Theme.selectedCardRing : 0),
-                style: .continuous
-            )
-            .fill(Theme.cardBody)
-            .padding(selected ? -Theme.selectedCardRing : 0)
-            .shadow(color: .black.opacity(0.18), radius: 5, y: 2)
-        }
-        // Hover used to drive `scaleEffect` on the whole card. That makes a
-        // 2 % scale a layout-affecting transform on a container whose shadow,
-        // clipped image and text all have to be re-rasterized — the single
-        // most expensive thing that happens while the pointer crosses the
-        // strip. Drawn on a fixed-size shape it stays a Core Animation-only
-        // change, and the card geometry never moves.
-        .background {
-            if hovering && !selected {
-                RoundedRectangle(cornerRadius: Theme.cardCorner, style: .continuous)
-                    .stroke(Theme.selection.opacity(0.55), lineWidth: 1.5)
-                    .padding(-1.5)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
-        }
-        .zIndex(selected ? 1 : 0)
-        // Selection has to land on the click, not drift in: a 0.32 s spring
-        // made the ring fade up over half a second, which reads as the bar
-        // being slow to acknowledge a click.
-        .animation(.easeOut(duration: 0.1), value: selected)
-        .animation(.easeOut(duration: 0.12), value: hovering)
         .contentShape(Rectangle())
-        .onHover { hovering = $0 }
         // Clicks are routed by `BarPanel.sendEvent` — see `BarClickRouter`.
         .onDrag {
             ClipDragProvider.make(for: item)
@@ -151,9 +96,7 @@ struct ClipCardView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(bandPrimaryText)
                     if isHistory {
-                        Text(item.cachedRelativeDate)
-                            .font(.system(size: 11))
-                            .foregroundStyle(bandSecondaryText)
+                        ClipAgeLabel(createdAt: item.createdAt, color: bandSecondaryText)
                     }
                 }
                 .lineLimit(1)
@@ -411,28 +354,31 @@ struct ClipCardView: View {
 
     private var footer: some View {
         ZStack {
-            Text(metaLeft)
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.cardTextSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .shadow(color: Theme.overlayTextShadow, radius: 2, y: 1)
+            metaLine
                 .frame(maxWidth: .infinity)
-            // Paste keeps cards clean, so the quick-paste hint only shows
-            // while the pointer is over the card. Its text is built once at
-            // card creation instead of on every hover and scroll pass, which
-            // is when this footer re-renders.
             if let quickPasteHint {
-                HStack(spacing: 3) {
-                    Spacer(minLength: 0)
-                    Text(settings.quickPasteModifierDisplay)
-                        .font(.system(size: 10, weight: .semibold))
-                    Text(quickPasteHint)
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .foregroundStyle(Theme.cardTextTertiary)
-                .opacity(hovering ? 1 : 0)
+                QuickPasteHint(id: item.id,
+                               modifier: settings.quickPasteModifierDisplay,
+                               number: quickPasteHint)
             }
+        }
+    }
+
+    /// The metadata line gets a shadow only where it sits on a picture or a
+    /// color swatch. On a plain card the shadow is all but the card's own
+    /// color and cannot be seen, while a shadow cast by text is one the
+    /// compositor has to work out again on every frame the card is on screen.
+    @ViewBuilder
+    private var metaLine: some View {
+        let line = Text(metaLeft)
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.cardTextSecondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        if item.type == .color || showsImage {
+            line.shadow(color: Theme.overlayTextShadow, radius: 2, y: 1)
+        } else {
+            line
         }
     }
 
@@ -614,6 +560,43 @@ struct ClipCardView: View {
             let board = store.addPinboard(name: name)
             store.saveToPinboard(item, boardID: board.id)
         }
+    }
+}
+
+/// A clip's age as of the moment the bar was opened.
+///
+/// Its own view, so that opening the bar re-words this one line. Reading the
+/// date in the card's body would re-evaluate every card on screen instead, on
+/// the hotkey path.
+private struct ClipAgeLabel: View {
+    let createdAt: Date
+    let color: Color
+
+    var body: some View {
+        Text(ClipItem.relativeDate(for: createdAt, now: ClipboardStore.shared.presentationDate))
+            .font(.system(size: 11))
+            .foregroundStyle(color)
+    }
+}
+
+/// Paste keeps cards clean, so the quick-paste number only shows while the
+/// pointer is over the card.
+private struct QuickPasteHint: View {
+    let id: UUID
+    let modifier: String
+    let number: String
+
+    var body: some View {
+        let shown = BarHover.shared.clipID == id
+        HStack(spacing: 3) {
+            Spacer(minLength: 0)
+            Text(modifier)
+                .font(.system(size: 10, weight: .semibold))
+            Text(number)
+                .font(.system(size: 10, weight: .semibold))
+        }
+        .foregroundStyle(Theme.cardTextTertiary)
+        .opacity(shown ? 1 : 0)
     }
 }
 

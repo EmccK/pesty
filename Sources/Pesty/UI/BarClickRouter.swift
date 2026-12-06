@@ -41,7 +41,7 @@ final class BarClickRouter {
 
     private var slots: [CardSlot] = []
     private var chromeFrames: [Chrome: CGRect] = [:]
-    private let probes = NSHashTable<CardFrameProbe>.weakObjects()
+    private let probes = NSHashTable<CardBackdropView>.weakObjects()
 
     /// Records one control's rectangle in window coordinates, the same space
     /// the card slots use.
@@ -57,14 +57,14 @@ final class BarClickRouter {
         chromeFrames.values.contains { $0.contains(point) }
     }
 
-    func track(_ probe: CardFrameProbe) {
+    func track(_ probe: CardBackdropView) {
         probes.add(probe)
     }
 
     /// Drops a card that left the hierarchy. A stale rectangle used to keep
     /// answering clicks, and the click was then thrown away because that id
     /// was no longer on screen.
-    func untrack(_ probe: CardFrameProbe) {
+    func untrack(_ probe: CardBackdropView) {
         let id = probe.clipID
         probe.clipID = nil
         probes.remove(probe)
@@ -110,9 +110,21 @@ final class BarClickRouter {
     /// visible. Hits are limited to `visibleIDs`, and an overlap is broken by
     /// the card whose center is nearest the pointer.
     func clipID(atWindowPoint point: CGPoint, visibleIDs: Set<UUID>) -> UUID? {
+        clipID(atWindowPoint: point) { visibleIDs.contains($0) }
+    }
+
+    /// The same lookup against the strip as it stands. The pointer asks this
+    /// on every move, so visibility is the store's own index rather than a
+    /// set rebuilt per call.
+    func clipID(atWindowPoint point: CGPoint) -> UUID? {
+        let store = ClipboardStore.shared
+        return clipID(atWindowPoint: point) { store.visibleIndex(of: $0) != Int.max }
+    }
+
+    private func clipID(atWindowPoint point: CGPoint, isVisible: (UUID) -> Bool) -> UUID? {
         refreshFrames()
         let hits = slots.map { CardHit(id: $0.id, frame: $0.globalFrame) }
-        return CardHitTesting.bestID(at: point, slots: hits, visibleIDs: visibleIDs)
+        return CardHitTesting.bestID(at: point, slots: hits, isVisible: isVisible)
     }
 
     static func log(_ message: String) {
@@ -157,6 +169,26 @@ final class BarClickRouter {
     }
 }
 
+/// The clip under the pointer, for the two things on a card that show it: the
+/// outline and the quick-paste number.
+///
+/// One value, worked out by the panel from the pointer and the cards' own
+/// rectangles, instead of an `onHover` on every card. A card passing under a
+/// resting pointer is not the pointer arriving on it, and treating it as that
+/// repainted cards on every frame of a scroll; the panel leaves this alone
+/// while the strip moves and looks again once it stops.
+@Observable
+@MainActor
+final class BarHover {
+    static let shared = BarHover()
+
+    private(set) var clipID: UUID?
+
+    func set(_ id: UUID?) {
+        if clipID != id { clipID = id }
+    }
+}
+
 struct CardHit: Equatable {
     let id: UUID
     let frame: CGRect
@@ -164,8 +196,12 @@ struct CardHit: Equatable {
 
 enum CardHitTesting {
     static func bestID(at point: CGPoint, slots: [CardHit], visibleIDs: Set<UUID>) -> UUID? {
+        bestID(at: point, slots: slots) { visibleIDs.contains($0) }
+    }
+
+    static func bestID(at point: CGPoint, slots: [CardHit], isVisible: (UUID) -> Bool) -> UUID? {
         let hits = slots.enumerated().filter { _, slot in
-            visibleIDs.contains(slot.id) && contains(slot.frame, point)
+            contains(slot.frame, point) && isVisible(slot.id)
         }
         return hits.min { a, b in
             let da = distance(a.element.frame, point)
@@ -193,19 +229,98 @@ enum CardHitTesting {
     }
 }
 
-/// One card's rectangle, read from AppKit at click time.
+/// What sits behind one card: its shadow, the selection ring and the hover
+/// outline, and the rectangle the click router reads.
 ///
-/// SwiftUI's `frame(in:)` was sampled when the card appeared and then left
-/// behind: the named coordinate space it watched was never installed, and the
-/// scroll view does not post bounds changes unless asked. After a scroll the
+/// The three are layers rather than SwiftUI shapes on purpose. A SwiftUI shape
+/// that appears, fades or changes size is redrawn on the main thread, and every
+/// redraw first waits for the render server to let go of the previous frame.
+/// With an arrow key repeating, that wait landed on every frame and the strip
+/// ran at half its frame rate. A layer's opacity is a property the render
+/// server animates on its own, so selection and hover cost the strip nothing.
+///
+/// The rectangle is read from AppKit at click time. SwiftUI's `frame(in:)` was
+/// sampled when the card appeared and then left behind: after a scroll the
 /// cached rectangle no longer covered the card, so the click missed.
-final class CardFrameProbe: NSView {
+final class CardBackdropView: NSView {
     var clipID: UUID?
+
+    private let shadowLayer = CALayer()
+    private let ringLayer = CALayer()
+    private let outlineLayer = CALayer()
+    private var isSelected = false
+    private var isHovered = false
+
+    /// The outline is a 1.5 pt line centered 1.5 pt outside the card.
+    private static let outlineWidth: CGFloat = 1.5
+    private static let outlineReach: CGFloat = 2.25
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        // The drop shadow belongs to a plain silhouette, not to the card:
+        // the card's own rounded rect when idle, and the ring's outer rect
+        // when selected, which is the card grown by the ring's width.
+        for layer in [shadowLayer, ringLayer] {
+            layer.shadowColor = .black
+            layer.shadowOpacity = 0.18
+            layer.shadowRadius = 5
+            layer.shadowOffset = CGSize(width: 0, height: -2)
+        }
+        // Paste's selection is a capsule behind the card, not a halo: the
+        // card sits inside 4 pt of accent color.
+        ringLayer.backgroundColor = NSColor(Theme.selection).cgColor
+        ringLayer.cornerCurve = .continuous
+        ringLayer.opacity = 0
+        outlineLayer.borderColor = NSColor(Theme.selection).withAlphaComponent(0.55).cgColor
+        outlineLayer.borderWidth = Self.outlineWidth
+        outlineLayer.cornerCurve = .continuous
+        outlineLayer.opacity = 0
+        for sublayer in [shadowLayer, ringLayer, outlineLayer] {
+            layer?.addSublayer(sublayer)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let ring = bounds.insetBy(dx: -Theme.selectedCardRing, dy: -Theme.selectedCardRing)
+        let ringRadius = Theme.cardCorner + Theme.selectedCardRing
+        shadowLayer.frame = bounds
+        shadowLayer.shadowPath = CGPath(roundedRect: bounds, cornerWidth: Theme.cardCorner,
+                                        cornerHeight: Theme.cardCorner, transform: nil)
+        ringLayer.frame = ring
+        ringLayer.cornerRadius = ringRadius
+        ringLayer.shadowPath = CGPath(roundedRect: CGRect(origin: .zero, size: ring.size),
+                                      cornerWidth: ringRadius, cornerHeight: ringRadius, transform: nil)
+        outlineLayer.frame = bounds.insetBy(dx: -Self.outlineReach, dy: -Self.outlineReach)
+        outlineLayer.cornerRadius = Theme.cardCorner + Self.outlineWidth / 2
+        CATransaction.commit()
+    }
+
+    /// Selection has to land on the click, not drift in, so the fades are
+    /// short; a card that is created already selected does not fade at all.
+    func show(selected: Bool, hovered: Bool, animated: Bool) {
+        guard selected != isSelected || hovered != isHovered else { return }
+        isSelected = selected
+        isHovered = hovered
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated)
+        CATransaction.setAnimationDuration(0.1)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        ringLayer.opacity = selected ? 1 : 0
+        shadowLayer.opacity = selected ? 0 : 1
+        outlineLayer.opacity = hovered && !selected ? 1 : 0
+        CATransaction.commit()
     }
 
     /// Window coordinates, origin at the top left, matching `BarPanel.windowPoint`.
@@ -222,28 +337,44 @@ final class CardFrameProbe: NSView {
     }
 }
 
-struct CardSlotReporter: NSViewRepresentable {
+/// The backdrop for one card. Its own view, so that a selection or hover
+/// change re-evaluates these few lines and nothing on the card itself.
+struct CardBackdrop: View {
     let id: UUID
 
-    func makeNSView(context: Context) -> CardFrameProbe {
-        let view = CardFrameProbe()
+    var body: some View {
+        CardBackdropHost(id: id,
+                         selected: ClipboardStore.shared.selectionFlag(for: id).isSelected,
+                         hovered: BarHover.shared.clipID == id)
+    }
+}
+
+private struct CardBackdropHost: NSViewRepresentable {
+    let id: UUID
+    let selected: Bool
+    let hovered: Bool
+
+    func makeNSView(context: Context) -> CardBackdropView {
+        let view = CardBackdropView()
         view.clipID = id
+        view.show(selected: selected, hovered: hovered, animated: false)
         BarClickRouter.shared.track(view)
         return view
     }
 
-    func updateNSView(_ view: CardFrameProbe, context: Context) {
+    func updateNSView(_ view: CardBackdropView, context: Context) {
         view.clipID = id
+        view.show(selected: selected, hovered: hovered, animated: true)
         BarClickRouter.shared.track(view)
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: CardFrameProbe, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: CardBackdropView, context: Context) -> CGSize? {
         guard let width = proposal.width, let height = proposal.height,
               width > 1, height > 1 else { return nil }
         return CGSize(width: width, height: height)
     }
 
-    static func dismantleNSView(_ view: CardFrameProbe, coordinator: ()) {
+    static func dismantleNSView(_ view: CardBackdropView, coordinator: ()) {
         BarClickRouter.shared.untrack(view)
     }
 }
