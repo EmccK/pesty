@@ -6,6 +6,8 @@ All notable changes to Pesty are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-07
+
 ### Fixed
 - Scrolling the strip no longer drops frames while the pointer rests on the
   bar. AppKit re-set the arrow cursor on every frame of a scroll, and with the
@@ -74,6 +76,8 @@ All notable changes to Pesty are documented here. The format is based on
 ### Removed
 - The `reference/paste-re` static-analysis notes on Paste are no longer
   published with the repository. They are kept locally and ignored by git.
+
+[1.5.0]: https://github.com/EmccK/pesty/releases/tag/v1.5.0
 
 ## [1.4.0] - 2026-10-25
 
