@@ -936,7 +936,7 @@ final class ClipboardStore {
 
     func clearMultiSelection() {
         guard !multiSelectedIDs.isEmpty || selectionAnchorID != selectedID else { return }
-        multiSelectedIDs = []
+        if !multiSelectedIDs.isEmpty { multiSelectedIDs = [] }
         selectionAnchorID = selectedID
     }
 
@@ -970,11 +970,17 @@ final class ClipboardStore {
         }
     }
 
-    func prepareForBarPresentation() {
+    func prepareForBarPresentation(now: Date = Date(),
+                                   refreshDateThreshold: TimeInterval = 5,
+                                   resetScroll: Bool = true) {
         applyRetentionPolicy()
-        presentationDate = Date()
+        if abs(now.timeIntervalSince(presentationDate)) >= refreshDateThreshold {
+            presentationDate = now
+        }
         clearMultiSelection()
-        barPresentationToken &+= 1
+        if resetScroll {
+            barPresentationToken &+= 1
+        }
         selectFirst()
         refreshSelectionFlags()
         warmPreviews()

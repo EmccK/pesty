@@ -82,24 +82,73 @@ final class PerformanceOptimizationTests: XCTestCase {
         XCTAssertEqual(rightEdgeFirst, 0)
     }
 
-    // MARK: - BarWindowController proportional interruption duration
+    // MARK: - BarWindowController Paste-matched fixed durations & rapid reversal continuity
 
-    func testProportionalDurationScalesInterruptedSlidesAndClampsFloor() {
-        XCTAssertEqual(
-            BarWindowController.proportionalDuration(0.20, distance: 350, fullDistance: 350),
-            0.20,
-            accuracy: 0.0001
-        )
-        XCTAssertEqual(
-            BarWindowController.proportionalDuration(0.20, distance: 175, fullDistance: 350),
-            0.10,
-            accuracy: 0.0001
-        )
-        XCTAssertEqual(
-            BarWindowController.proportionalDuration(0.20, distance: 10, fullDistance: 350),
-            0.06,
-            accuracy: 0.0001
-        )
+    func testRapidShowHideReversalsKeepPasteDurationsAndContinuousOrigin() throws {
+        _ = NSApplication.shared
+        let controller = BarWindowController()
+        controller.layoutHidden()
+
+        // 1. Cold open starts from off-screen with Paste's 0.15s duration and backwards fillMode.
+        controller.show()
+        let window = try XCTUnwrap(controller.window)
+        let root = try XCTUnwrap(window.contentView as? BarRootView)
+        let layer = try XCTUnwrap(root.surface.layer)
+
+        let open1 = try XCTUnwrap(layer.animation(forKey: "position") as? CABasicAnimation)
+        XCTAssertEqual(open1.duration, BarWindowController.showDuration, accuracy: 0.001)
+        XCTAssertEqual(open1.fillMode, .backwards)
+
+        // Advance mid-flight into the open slide, then interrupt with hide().
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        let midOpenY = layer.presentation()?.frame.origin.y ?? 0
+        controller.hide()
+
+        let close1 = try XCTUnwrap(layer.animation(forKey: "position") as? CABasicAnimation)
+        let closeFrom = try XCTUnwrap((close1.fromValue as? NSValue)?.pointValue)
+        let closeTo = try XCTUnwrap((close1.toValue as? NSValue)?.pointValue)
+        // Paste keeps the full 0.20s close duration even when interrupting open mid-flight.
+        XCTAssertEqual(close1.duration, BarWindowController.hideDuration, accuracy: 0.001)
+        XCTAssertEqual(close1.fillMode, .backwards)
+        XCTAssertEqual(closeFrom.y, midOpenY, accuracy: 4.0)
+        XCTAssertEqual(closeTo.y, -window.frame.height, accuracy: 0.5)
+
+        // Advance mid-flight into the close slide, then interrupt with show() again.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.07))
+        let midCloseY = layer.presentation()?.frame.origin.y ?? -window.frame.height
+        controller.show()
+
+        let open2 = try XCTUnwrap(layer.animation(forKey: "position") as? CABasicAnimation)
+        let open2From = try XCTUnwrap((open2.fromValue as? NSValue)?.pointValue)
+        let open2To = try XCTUnwrap((open2.toValue as? NSValue)?.pointValue)
+        // Paste keeps the full 0.15s open duration (never compresses to 0.06s)
+        // and reverses smoothly from the live on-screen position instead of jumping to -H.
+        XCTAssertEqual(open2.duration, BarWindowController.showDuration, accuracy: 0.001)
+        XCTAssertEqual(open2.fillMode, .backwards)
+        XCTAssertEqual(open2From.y, midCloseY, accuracy: 4.0)
+        XCTAssertGreaterThan(open2From.y, -window.frame.height + 10)
+        XCTAssertEqual(open2To.y, 0, accuracy: 0.5)
+
+        controller.forceHide()
+    }
+
+    func testPrepareForBarPresentationSkipsRedundantDateAndScrollUpdates() {
+        let store = ClipboardStore.shared
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        store.prepareForBarPresentation(now: t0, refreshDateThreshold: 0, resetScroll: true)
+        let tokenAfterReset = store.barPresentationToken
+        let dateAfterReset = store.presentationDate
+
+        // Immediate rapid re-open within threshold with resetScroll: false keeps both stable.
+        store.prepareForBarPresentation(now: t0.addingTimeInterval(0.3), refreshDateThreshold: 5, resetScroll: false)
+        XCTAssertEqual(store.barPresentationToken, tokenAfterReset)
+        XCTAssertEqual(store.presentationDate, dateAfterReset)
+
+        // Once the threshold passes, presentationDate refreshes cleanly.
+        let tLater = t0.addingTimeInterval(10)
+        store.prepareForBarPresentation(now: tLater, refreshDateThreshold: 5, resetScroll: false)
+        XCTAssertEqual(store.barPresentationToken, tokenAfterReset)
+        XCTAssertEqual(store.presentationDate, tLater)
     }
 
     // MARK: - BarHover per-clip flag isolation
@@ -184,5 +233,43 @@ final class PerformanceOptimizationTests: XCTestCase {
         let expected = CGSize(width: 1920, height: 1080)
         ImagePixelSize.store(expected, for: url)
         XCTAssertEqual(ImagePixelSize.cached(for: url), expected)
+    }
+
+    // MARK: - Menu bar icon click auto-hide bounce guard
+
+    func testStatusItemAutoHideGuardConsumesMatchingClickOnceAndExpires() {
+        let controller = AppController.shared
+        _ = controller.consumeStatusItemAutoHide(now: 1000)
+
+        controller.noteBarAutoHiddenByStatusItemClick(now: 100.0)
+        // Matching leftMouseUp within the click window is consumed once...
+        XCTAssertTrue(controller.consumeStatusItemAutoHide(now: 100.08))
+        // ...so an immediate second click re-opens normally.
+        XCTAssertFalse(controller.consumeStatusItemAutoHide(now: 100.12))
+
+        // An unconsumed mouseDown (e.g. user dragged off the status icon) expires cleanly.
+        controller.noteBarAutoHiddenByStatusItemClick(now: 200.0)
+        XCTAssertFalse(controller.consumeStatusItemAutoHide(now: 201.0))
+    }
+
+    // MARK: - BarWindowController slide animation regression guard
+
+    func testShowAfterLayoutHiddenAnimatesFromOffscreenNotZero() throws {
+        _ = NSApplication.shared
+        let controller = BarWindowController()
+        controller.layoutHidden()
+        controller.show()
+
+        let window = try XCTUnwrap(controller.window)
+        let root = try XCTUnwrap(window.contentView as? BarRootView)
+        let anim = try XCTUnwrap(root.surface.layer?.animation(forKey: "position") as? CABasicAnimation)
+        let from = try XCTUnwrap((anim.fromValue as? NSValue)?.pointValue)
+        let to = try XCTUnwrap((anim.toValue as? NSValue)?.pointValue)
+
+        XCTAssertEqual(from.y, -window.frame.height, accuracy: 0.5)
+        XCTAssertEqual(to.y, 0, accuracy: 0.5)
+        XCTAssertEqual(anim.duration, 0.15, accuracy: 0.001)
+
+        controller.forceHide()
     }
 }

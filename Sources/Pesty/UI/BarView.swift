@@ -651,29 +651,53 @@ private struct StripScrollController: View {
 
 // MARK: - AppKit probes
 
-/// Publishes one control's rectangle to the click router.
-///
-/// The router works in window coordinates at `sendEvent` time, before SwiftUI
-/// has decided who owns the click, so it cannot ask the layout where the search
-/// capsule or the source row ended up. Reporting the frames as they settle is
-/// cheaper than a hit test that would come back with the hosting view and no
-/// answer at all: SwiftUI buttons are not separate `NSView`s.
-struct ChromeFrameReporter: View {
+/// Publishes one control's rectangle to the click router in AppKit window
+/// coordinates (top-left origin), matching `BarPanel.windowPoint` and
+/// `CardBackdropView.currentFrame` even when the hosted glass card is inset
+/// inside a full-width panel window.
+struct ChromeFrameReporter: NSViewRepresentable {
     let region: BarClickRouter.Chrome
 
-    var body: some View {
-        GeometryReader { proxy in
-            Color.clear
-                .onAppear { publish(proxy.frame(in: .global)) }
-                // The search capsule changes width whenever it opens or closes,
-                // so the recorded rectangle has to follow it or the collapsed
-                // control would keep claiming the expanded field's span.
-                .onChange(of: proxy.frame(in: .global)) { _, frame in publish(frame) }
-        }
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.region = region
+        return view
     }
 
-    private func publish(_ frame: CGRect) {
-        BarClickRouter.shared.registerChrome(region, frame: frame)
+    func updateNSView(_ view: ProbeView, context: Context) {
+        view.region = region
+        view.publishIfNeeded()
+    }
+
+    final class ProbeView: NSView {
+        var region: BarClickRouter.Chrome = .search
+        private var lastPublishedFrame: CGRect = .zero
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func layout() {
+            super.layout()
+            publishIfNeeded()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            publishIfNeeded()
+        }
+
+        func publishIfNeeded() {
+            guard let window, bounds.width > 0, bounds.height > 0 else { return }
+            let inWindow = convert(bounds, to: nil)
+            let frame = CGRect(
+                x: inWindow.minX,
+                y: window.frame.height - inWindow.maxY,
+                width: inWindow.width,
+                height: inWindow.height
+            )
+            guard frame != lastPublishedFrame else { return }
+            lastPublishedFrame = frame
+            BarClickRouter.shared.registerChrome(region, frame: frame)
+        }
     }
 }
 

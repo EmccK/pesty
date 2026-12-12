@@ -160,8 +160,10 @@ enum PasteService {
     private static func waitForFrontmost(_ app: NSRunningApplication, attempts: Int) {
         guard attempts > 0, !app.isTerminated else { return }
         // One frame of cadence: fast enough to send ⌘V the moment the target
-        // takes focus, slow enough not to spin the main queue.
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
+        // takes focus and Pesty's non-activating panel is no longer key, slow
+        // enough not to spin the main queue.
+        if NSApp.keyWindow == nil,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { sendCommandV() }
             return
         }

@@ -25,6 +25,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     var suppressAutoHide = false
 
+    /// Tracks when a left mouse-down on Pesty's own status-bar button triggered
+    /// `windowDidResignKey` auto-hide before the matching `leftMouseUp` fires
+    /// `statusItemClicked()`. Consuming it on that `leftMouseUp` prevents a
+    /// single click to close from bouncing the bar immediately back open.
+    private var statusItemAutoHideDeadline: CFTimeInterval = 0
+    static let statusItemAutoHideWindow: CFTimeInterval = 0.6
+
+    /// Set once `barDidHide()` has reset the bar to its opening state while off
+    /// screen, so a quick re-open avoids firing duplicate `@Observable` writes
+    /// on frame 0 of the slide.
+    private var barStateCleanWhileHidden = false
+    /// Deferred off-screen layout after `barDidHide()` completes, cancelled if
+    /// the user re-opens immediately during rapid toggling.
+    private var pendingHiddenLayout: DispatchWorkItem?
+    private static let hiddenLayoutDelay: TimeInterval = 0.08
+
     /// When the search query last became empty via the keyboard. A bare
     /// Backspace deletes the selected clip, and the keystroke that clears the
     /// query must stay unambiguously separate from the keystroke that deletes.
@@ -190,17 +206,45 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem = item
     }
 
-    /// A left click toggles the bar; a right or Control-click opens the menu.
+    /// True when the pointer currently sits over Pesty's menu-bar status button.
+    var isPointerOnStatusItemButton: Bool {
+        guard let button = statusItem?.button,
+              let buttonWindow = button.window else { return false }
+        let rectInWindow = button.convert(button.bounds, to: nil)
+        let rectOnScreen = buttonWindow.convertToScreen(rectInWindow)
+        return NSMouseInRect(NSEvent.mouseLocation, rectOnScreen, false)
+    }
+
+    func noteBarAutoHiddenByStatusItemClick(now: CFTimeInterval = CACurrentMediaTime()) {
+        statusItemAutoHideDeadline = now + Self.statusItemAutoHideWindow
+    }
+
+    /// Consumes a pending status-item auto-hide mark so the matching `leftMouseUp`
+    /// completes the close instead of toggling the bar straight back open.
+    func consumeStatusItemAutoHide(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+        guard statusItemAutoHideDeadline > 0 else { return false }
+        let active = now <= statusItemAutoHideDeadline
+        statusItemAutoHideDeadline = 0
+        return active
+    }
+
+    /// A left click toggles the bar; a right or Control-click opens the menu,
+    /// matching Paste's `StatusItem.statusItemAction` (`leftMouseUp` / `rightMouseUp`).
     /// A status item with a permanent `menu` never sends its action, so the
     /// menu is attached only for the duration of this click. `performClick`
     /// runs the menu's tracking loop and returns once it closes.
     @objc private func statusItemClicked() {
         guard let item = statusItem else { return }
         let event = NSApp.currentEvent
-        guard event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true else {
+        let isMenuTrigger = event?.type == .rightMouseUp
+            || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
+            || event?.modifierFlags.contains(.control) == true
+        guard isMenuTrigger else {
+            if consumeStatusItemAutoHide() { return }
             toggleBar()
             return
         }
+        statusItemAutoHideDeadline = 0
         item.menu = makeStatusMenu()
         item.button?.performClick(nil)
         item.menu = nil
@@ -279,6 +323,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func toggleICloudSync() {
         let enabling = !Settings.shared.iCloudSync
         if enabling && !ClipboardStore.shared.iCloudAvailable {
+            NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = L("iCloud Drive Unavailable")
             alert.informativeText = L("Sign in to iCloud and enable iCloud Drive in System Settings to sync your clipboard across your Macs.")
@@ -329,6 +374,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// A sleep cycle can strand the bar mid-transition and can drop the Carbon hotkey.
     /// Reset both rather than trying to reason about what survived.
     @objc private func systemDidWake() {
+        cancelPendingHiddenLayout()
+        barStateCleanWhileHidden = false
         barController?.forceHide()
         stopKeyMonitor()
         HotKeyCenter.shared.reload()
@@ -342,11 +389,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// RegisterEventHotKey failure during display churn would leave the app with no
     /// hotkey at all until the next relaunch - the exact bug this is meant to fix.
     @objc private func screenParametersChanged() {
+        cancelPendingHiddenLayout()
+        barStateCleanWhileHidden = false
         barController?.forceHide()
         stopKeyMonitor()
     }
 
     func showBar() {
+        // Match Paste's `AppCoordinator.show`: if a modal dialog is already up,
+        // bring it forward instead of opening the clipboard bar underneath it.
+        if NSApp.modalWindow != nil {
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        statusItemAutoHideDeadline = 0
+        cancelPendingHiddenLayout()
         let front = NSWorkspace.shared.frontmostApplication
         if let front, !isPesty(front) {
             previousApp = front
@@ -355,7 +412,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // A show that catches the bar on its way down only turns it round, the
         // way Paste's does: the close never landed, so the bar comes back as
         // it was instead of being put back to its opening state.
-        if barController?.isHiding != true { resetBarState() }
+        if barController?.isHiding != true {
+            let needsScrollReset = !barStateCleanWhileHidden || (barController?.isStripScrolled == true)
+            resetBarState(resetScroll: needsScrollReset)
+        }
+        barStateCleanWhileHidden = false
 
         // Rebuild if the panel was ever torn down - a nil window is another way the
         // bar silently stops appearing.
@@ -367,17 +428,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// Puts the bar back the way it opens: history, no query, the newest clip
-    /// selected, the strip at its start.
-    private func resetBarState() {
+    /// selected, the strip at its start. Guards every `@Observable` write so an
+    /// already-clean bar does not trigger SwiftUI invalidations on frame 0.
+    private func resetBarState(resetScroll: Bool = true) {
         // The panel keeps its first responder across orderOut, so a field
         // left focused by a hide mid-search would otherwise own the next
         // presentation's keys: Return would not paste and arrows would move
         // a caret in an empty query.
         barController?.resignSearch()
-        store.barInputMode = .cards
-        store.searchText = ""
-        store.source = .history
-        store.prepareForBarPresentation()
+        if store.barInputMode != .cards { store.barInputMode = .cards }
+        if !store.searchText.isEmpty { store.searchText = "" }
+        if store.source != .history { store.source = .history }
+        store.prepareForBarPresentation(resetScroll: resetScroll)
+    }
+
+    private func cancelPendingHiddenLayout() {
+        pendingHiddenLayout?.cancel()
+        pendingHiddenLayout = nil
     }
 
     /// Builds the bar and lays it out before anyone has asked for it. Building
@@ -389,12 +456,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         barController?.layoutHidden()
     }
 
-    /// Called once the bar is off screen. The reset is done now, and laid out
-    /// now, so that the next hotkey press finds the strip already in the state
-    /// it opens in and has nothing left to do but slide it up.
+    /// Called once the bar is off screen. Lightweight state resets immediately,
+    /// while the off-screen redraw is deferred briefly so rapid open-close cycles
+    /// never stall behind a synchronous `displayIfNeeded()` right before reopen.
     func barDidHide() {
-        resetBarState()
-        barController?.layoutHidden()
+        resetBarState(resetScroll: barController?.isStripScrolled ?? true)
+        barStateCleanWhileHidden = true
+        cancelPendingHiddenLayout()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingHiddenLayout = nil
+            self.barController?.layoutHidden()
+        }
+        pendingHiddenLayout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hiddenLayoutDelay, execute: work)
     }
 
     func hideBar() {
@@ -501,7 +576,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func pasteItem(_ item: ClipItem, format: PasteFormat = .original) {
         let target = pasteTarget
+        let wasKey = barController?.window?.isKeyWindow == true
         hideBar()
+        // Release key focus immediately so synthetic ⌘V lands in `target` while
+        // the bar's 0.2 s slide-out finishes (matching Paste's `NSApp.deactivate()`
+        // on paste without dimming the glass on ordinary closes).
+        if wasKey { NSApp.deactivate() }
         let previousChange = NSPasteboard.general.changeCount
         PasteService.paste(item, into: target, monitor: monitor, format: format)
         if Settings.shared.promoteOnPaste, NSPasteboard.general.changeCount != previousChange {
@@ -629,6 +709,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         suppressAutoHide = true
         defer { suppressAutoHide = false }
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = L("Delete %ld Clips?", targets.count)
         let noUndo = permanently || Settings.shared.deletePermanently

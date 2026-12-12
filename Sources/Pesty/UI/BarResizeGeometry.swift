@@ -19,75 +19,123 @@ enum BarResizeGeometry {
         return min(maximumHeight, max(minimumHeight, height))
     }
 
-    /// Paste floats its bar a hair off the screen edges: measured live, its
-    /// panel clears the left, right, and bottom of the visible frame by the
-    /// same ~8 pt, and its bottom corners stay visible above whatever sits
-    /// below the bar.
+    /// Paste floats its glass surface 8 pt off the left, right, and bottom edges
+    /// *inside* a full-width window anchored to the bottom edge of the screen.
+    /// Keeping the window itself flush with the bottom edge lets the glass card
+    /// slide cleanly out of and back into the physical screen bezel instead of
+    /// clipping along an invisible line 8 pt up in mid-air.
     static let sideInset: CGFloat = 8
     static let bottomInset: CGFloat = 8
 
     /// Narrow displays trade margin for width rather than collapsing the bar.
     private static let minimumPanelWidth: CGFloat = 480
 
+    /// Horizontal inset applied inside the sliding surface on a display of `width`.
+    static func effectiveSideInset(forDisplayWidth width: CGFloat) -> CGFloat {
+        guard width.isFinite, width > 0 else { return 0 }
+        return min(sideInset, max(0, (width - minimumPanelWidth) / 2))
+    }
+
+    /// The screen region the bar anchors to.
+    ///
+    /// When `coversDock` is true (default, matching Paste's `.mainMenu`-level
+    /// panel), the window spans the full screen width from the physical bottom
+    /// edge (`screenFrame.minY`) up to the bottom of the menu bar
+    /// (`visibleFrame.maxY`), so the slide enters and exits right at the display
+    /// bezel over the Dock. When pinned open below the Dock (`coversDock == false`),
+    /// it stays inside `visibleFrame`.
+    static func anchorFrame(
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        coversDock: Bool
+    ) -> CGRect {
+        guard coversDock else { return visibleFrame }
+        let topLimit = max(screenFrame.minY, visibleFrame.maxY)
+        return CGRect(
+            x: screenFrame.minX,
+            y: screenFrame.minY,
+            width: screenFrame.width,
+            height: topLimit - screenFrame.minY
+        )
+    }
+
     /// Applies the portable preference range first, then caps the result to
-    /// the usable height of the target display. The bottom inset is spent
-    /// before the panel is placed, so it comes out of the usable height too.
+    /// the usable glass height of the target display. The bottom inset lives
+    /// inside the window below the glass, so it comes out of the height budget.
     static func effectiveHeight(
         for requestedHeight: Double,
-        in visibleFrame: CGRect
+        in anchorFrame: CGRect
     ) -> CGFloat {
-        let displayHeight = visibleFrame.height
+        let displayHeight = anchorFrame.height
         guard displayHeight.isFinite, displayHeight > 0 else { return 0 }
         let usableHeight = max(0, displayHeight - bottomInset)
         return min(CGFloat(normalizedPersistedHeight(requestedHeight)), usableHeight)
     }
 
-    /// The panel frame with the side and bottom margins applied, sharing the
-    /// insets with every code path that rebuilds a frame from a visible frame.
-    static func insetFrame(height: CGFloat, in visibleFrame: CGRect) -> CGRect {
-        let inset = min(sideInset, max(0, (visibleFrame.width - minimumPanelWidth) / 2))
+    /// The outer window frame for a given visible glass `height`: full anchor
+    /// width, flush with `anchorFrame.minY`, tall enough to hold the glass plus
+    /// the bottom inset.
+    static func windowFrame(glassHeight: CGFloat, in anchorFrame: CGRect) -> CGRect {
+        let clampedGlass = max(0, min(glassHeight, max(0, anchorFrame.height - bottomInset)))
         return CGRect(
-            x: visibleFrame.minX + inset,
-            y: visibleFrame.minY + bottomInset,
-            width: visibleFrame.width - inset * 2,
-            height: height
+            x: anchorFrame.minX,
+            y: anchorFrame.minY,
+            width: anchorFrame.width,
+            height: clampedGlass + bottomInset
         )
     }
 
-    /// Produces the complete bottom-docked panel frame for a target display.
+    /// Produces the complete bottom-docked outer window frame for a display.
     static func panelFrame(
         for requestedHeight: Double,
-        in visibleFrame: CGRect
+        in anchorFrame: CGRect
     ) -> CGRect {
-        insetFrame(
-            height: effectiveHeight(for: requestedHeight, in: visibleFrame),
-            in: visibleFrame
+        windowFrame(
+            glassHeight: effectiveHeight(for: requestedHeight, in: anchorFrame),
+            in: anchorFrame
         )
     }
 
-    /// The content view exactly fills the panel: the glass draws all four
-    /// rounded corners in view, like Paste's floating panel.
+    /// The sliding surface fills the outer window when fully presented.
     static func presentedContentFrame(panelSize: CGSize) -> CGRect {
         CGRect(x: 0, y: 0, width: panelSize.width, height: panelSize.height)
+    }
+
+    /// Where the rounded glass card sits inside the sliding surface: inset by
+    /// `sideInset` on left/right and `bottomInset` at the bottom, flush at the
+    /// top (`top: 0`), matching Paste 7.0.5's `MainView` layout.
+    static func glassFrame(forPanelSize panelSize: CGSize) -> CGRect {
+        let inset = effectiveSideInset(forDisplayWidth: panelSize.width)
+        return CGRect(
+            x: inset,
+            y: bottomInset,
+            width: max(0, panelSize.width - inset * 2),
+            height: max(0, panelSize.height - bottomInset)
+        )
+    }
+
+    /// Converts an outer window height back to the persisted glass height.
+    static func glassHeight(forWindowHeight windowHeight: CGFloat) -> CGFloat {
+        max(0, windowHeight - bottomInset)
     }
 }
 
 /// Immutable state captured at mouse-down so live resizing does not feed the
 /// moving panel geometry back into the drag calculation.
 struct BarResizeSession: Equatable {
-    let initialPanelHeight: CGFloat
+    let initialGlassHeight: CGFloat
     let initialScreenY: CGFloat
-    let visibleFrame: CGRect
+    let anchorFrame: CGRect
 
     init(
-        initialPanelHeight: CGFloat,
+        initialGlassHeight: CGFloat,
         initialScreenY: CGFloat,
-        visibleFrame: CGRect
+        anchorFrame: CGRect
     ) {
-        self.visibleFrame = visibleFrame
-        self.initialPanelHeight = BarResizeGeometry.effectiveHeight(
-            for: Double(initialPanelHeight),
-            in: visibleFrame
+        self.anchorFrame = anchorFrame
+        self.initialGlassHeight = BarResizeGeometry.effectiveHeight(
+            for: Double(initialGlassHeight),
+            in: anchorFrame
         )
         self.initialScreenY = initialScreenY
     }
@@ -96,17 +144,17 @@ struct BarResizeSession: Equatable {
     /// travel adds to the bar height and downward travel subtracts from it.
     func height(atScreenY screenY: CGFloat) -> CGFloat {
         guard initialScreenY.isFinite, screenY.isFinite else {
-            return initialPanelHeight
+            return initialGlassHeight
         }
-        let requestedHeight = initialPanelHeight + (screenY - initialScreenY)
+        let requestedHeight = initialGlassHeight + (screenY - initialScreenY)
         return BarResizeGeometry.effectiveHeight(
             for: Double(requestedHeight),
-            in: visibleFrame
+            in: anchorFrame
         )
     }
 
     func frame(atScreenY screenY: CGFloat) -> CGRect {
-        BarResizeGeometry.insetFrame(height: height(atScreenY: screenY), in: visibleFrame)
+        BarResizeGeometry.windowFrame(glassHeight: height(atScreenY: screenY), in: anchorFrame)
     }
 
     /// The portable value to write only after a successful drag completes.
@@ -116,9 +164,9 @@ struct BarResizeSession: Equatable {
         )
     }
 
-    var cancelledHeight: CGFloat { initialPanelHeight }
+    var cancelledHeight: CGFloat { initialGlassHeight }
 
     var cancelledFrame: CGRect {
-        BarResizeGeometry.insetFrame(height: initialPanelHeight, in: visibleFrame)
+        BarResizeGeometry.windowFrame(glassHeight: initialGlassHeight, in: anchorFrame)
     }
 }
