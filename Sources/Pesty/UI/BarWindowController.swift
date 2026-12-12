@@ -33,7 +33,6 @@ final class BarPanel: NSPanel {
         let point = windowPoint(of: event)
         let store = ClipboardStore.shared
         let router = BarClickRouter.shared
-        let visible = Set(store.visibleItems.map(\.id))
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         func trace(_ action: String) {
             router.trace(
@@ -41,12 +40,12 @@ final class BarPanel: NSPanel {
                 raw: event.locationInWindow,
                 clickCount: event.clickCount,
                 flags: flags,
-                visibleIDs: visible,
+                isVisible: { store.visibleIndex(of: $0) != Int.max },
                 action: action
             )
         }
 
-        guard let clipID = router.clipID(atWindowPoint: point, visibleIDs: visible) else {
+        guard let clipID = router.clipID(atWindowPoint: point, forceRefresh: true) else {
             // Not a card. A click on the panel's dead space puts the row back
             // the way it rests: Paste's expanded field is a transient mode, so
             // clicking away from it collapses it rather than leaving a
@@ -61,7 +60,7 @@ final class BarPanel: NSPanel {
             return
         }
 
-        guard let item = store.visibleItems.first(where: { $0.id == clipID }) else {
+        guard let item = store.visibleItem(withID: clipID) else {
             trace("miss \(clipID.uuidString) not visible")
             super.sendEvent(event)
             return
@@ -138,16 +137,22 @@ final class BarPanel: NSPanel {
 /// either does.
 final class BarRootView: NSView {
     let surface: NSView
+    weak var cachedStripScrollView: NSScrollView?
     private var pointerArea: NSTrackingArea?
     /// Set whenever something outside the panel may have changed the cursor:
     /// the pointer left, or the panel lost and regained key status.
     private var arrowNeedsSet = true
-    /// Pending while the strip is moving; hover is looked up again when it runs.
-    private var hoverResync: DispatchWorkItem?
+    /// Coalesced hover resync while the strip is scrolling: instead of creating
+    /// and cancelling a timer on every 120 Hz scroll frame, record the latest
+    /// scroll timestamp and check once when the single scheduled timer fires.
+    private var lastScrollTime: CFTimeInterval = 0
+    private var hoverResyncWorkItem: DispatchWorkItem?
+    private static let hoverResyncDelay: CFTimeInterval = 0.12
 
     init(surface: NSView) {
         self.surface = surface
         super.init(frame: .zero)
+        wantsLayer = true
         addSubview(surface)
         NotificationCenter.default.addObserver(
             self, selector: #selector(clipViewDidScroll(_:)),
@@ -155,6 +160,10 @@ final class BarRootView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
 
     func invalidateCursor() {
         arrowNeedsSet = true
@@ -196,13 +205,13 @@ final class BarRootView: NSView {
     }
 
     func clearHover() {
-        hoverResync?.cancel()
-        hoverResync = nil
+        hoverResyncWorkItem?.cancel()
+        hoverResyncWorkItem = nil
         BarHover.shared.set(nil)
     }
 
     private func hover(at point: NSPoint) {
-        guard hoverResync == nil, let window else { return }
+        guard hoverResyncWorkItem == nil, let window else { return }
         let fromTop = CGPoint(x: point.x, y: window.frame.height - point.y)
         BarHover.shared.set(BarClickRouter.shared.clipID(atWindowPoint: fromTop))
     }
@@ -210,13 +219,26 @@ final class BarRootView: NSView {
     @objc private func clipViewDidScroll(_ note: Notification) {
         // The strip is also put back to its start while the bar is hidden.
         guard let window, window.isVisible, (note.object as? NSView)?.window === window else { return }
-        hoverResync?.cancel()
-        let resync = DispatchWorkItem { [weak self] in
-            self?.hoverResync = nil
-            self?.syncHoverToPointer()
+        BarClickRouter.shared.markFramesDirty()
+        lastScrollTime = CACurrentMediaTime()
+        if hoverResyncWorkItem == nil {
+            scheduleHoverResync(after: Self.hoverResyncDelay)
         }
-        hoverResync = resync
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: resync)
+    }
+
+    private func scheduleHoverResync(after delay: CFTimeInterval) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let remaining = Self.hoverResyncDelay - (CACurrentMediaTime() - self.lastScrollTime)
+            if remaining > 0.005 {
+                self.scheduleHoverResync(after: remaining)
+                return
+            }
+            self.hoverResyncWorkItem = nil
+            self.syncHoverToPointer()
+        }
+        hoverResyncWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     override func cursorUpdate(with event: NSEvent) {
@@ -253,6 +275,8 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
     /// The show that has ordered the panel front and is waiting for the window
     /// server to put it on screen before sliding the surface up.
     private var awaitingScreen: Int?
+    private var settleBackstop: DispatchWorkItem?
+    private var revealBackstopWorkItem: DispatchWorkItem?
 
     /// True while the bar is up or on its way up. `AppController.toggleBar` asks this
     /// instead of `window.isVisible`.
@@ -268,9 +292,24 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
     // on ease-in-ease-out.
     private static let showDuration: TimeInterval = 0.15
     private static let hideDuration: TimeInterval = 0.2
+    private static let reduceMotionDuration: TimeInterval = 0.12
+    private static let minInterruptedDuration: TimeInterval = 0.06
     private static let showTiming = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1.0)
     private static let revealBackstop: TimeInterval = 0.3
     private static let hideTiming = CAMediaTimingFunction(name: .easeInEaseOut)
+    private static let reduceMotionTiming = CAMediaTimingFunction(name: .easeOut)
+
+    /// Scales a slide duration to the remaining distance when a show/hide
+    /// interrupts the opposite transition mid-flight, preserving consistent
+    /// physical velocity instead of stretching a tiny travel over the full time.
+    static func proportionalDuration(_ fullDuration: TimeInterval,
+                                     distance: CGFloat,
+                                     fullDistance: CGFloat) -> TimeInterval {
+        guard fullDistance > 1 else { return fullDuration }
+        let fraction = min(1.0, max(0.0, Double(abs(distance) / fullDistance)))
+        guard fraction < 0.999 else { return fullDuration }
+        return max(minInterruptedDuration, fullDuration * fraction)
+    }
 
     init() {
         let panel = BarPanel(
@@ -411,12 +450,25 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
         return true
     }
 
-    /// The scroll view under the pointer, found by hit-testing so wheel events
-    /// over the rest of the panel keep their normal behaviour.
+    /// The scroll view under the pointer. Fast-paths the main card strip via a
+    /// cached weak reference so 120 Hz trackpad/wheel streams avoid walking the
+    /// full view hierarchy on every event; falls back to hit-testing for other
+    /// scroll views such as the pinboard tab row.
     private func horizontalScrollView(at windowPoint: NSPoint) -> NSScrollView? {
-        var view = root.hitTest(root.convert(windowPoint, from: nil))
+        let localPoint = root.convert(windowPoint, from: nil)
+        if let cached = root.cachedStripScrollView, cached.window === window {
+            let stripRect = cached.convert(cached.bounds, to: root)
+            if stripRect.contains(localPoint) { return cached }
+        }
+        var view = root.hitTest(localPoint)
         while let current = view {
-            if let scrollView = current as? NSScrollView { return scrollView }
+            if let scrollView = current as? NSScrollView {
+                if scrollView.contentView.bounds.width > scrollView.contentView.bounds.height,
+                   scrollView.frame.height > Theme.topBarHeight {
+                    root.cachedStripScrollView = scrollView
+                }
+                return scrollView
+            }
             view = current.superview
         }
         return nil
@@ -448,6 +500,10 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
 
     /// Bumps the transition counter so any completion still in flight becomes stale.
     private func beginTransition() -> Int {
+        settleBackstop?.cancel()
+        settleBackstop = nil
+        revealBackstopWorkItem?.cancel()
+        revealBackstopWorkItem = nil
         epoch &+= 1
         return epoch
     }
@@ -461,6 +517,8 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
     /// bug. Bumping `epoch` on settle makes the second caller for the same token a no-op.
     private func settle(_ token: Int, _ body: () -> Void) {
         guard epoch == token else { return }
+        settleBackstop?.cancel()
+        settleBackstop = nil
         epoch &+= 1
         body()
     }
@@ -468,7 +526,8 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
     func show() {
         guard let panel = window else { return }
         guard let screen = Self.targetScreen() else { return }
-        panel.level = Settings.shared.hideOnClickOutside ? .modalPanel : .floating
+        let targetLevel: NSWindow.Level = Settings.shared.hideOnClickOutside ? .modalPanel : .floating
+        if panel.level != targetLevel { panel.level = targetLevel }
         let vf = screen.visibleFrame
         let onScreen = BarResizeGeometry.panelFrame(
             for: Settings.shared.barHeight,
@@ -485,14 +544,36 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
         // flew across the bezel. A view clipped to the window can never escape it.
         let presented = BarResizeGeometry.presentedContentFrame(panelSize: onScreen.size)
         let interrupting = isInTransition
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         freezeSurface()
-        panel.setFrame(onScreen, display: false)
-        if !interrupting {
-            root.surface.frame = presented.offsetBy(dx: 0, dy: -presented.height)
+        if panel.frame != onScreen {
+            panel.setFrame(onScreen, display: false)
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if reduceMotion {
+            if root.surface.frame != presented {
+                root.surface.frame = presented
+            }
+            if !interrupting {
+                panel.alphaValue = 0
+            }
+        } else {
+            if panel.alphaValue != 1 { panel.alphaValue = 1 }
+            if !interrupting {
+                let offscreen = presented.offsetBy(dx: 0, dy: -presented.height)
+                if root.surface.frame.size == offscreen.size {
+                    root.surface.setFrameOrigin(offscreen.origin)
+                } else {
+                    root.surface.frame = offscreen
+                }
+            }
+        }
+        CATransaction.commit()
 
         let token = beginTransition()
         phase = .showing(token)
+        ClipboardStore.shared.setBarVisible(true)
 
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
@@ -510,9 +591,11 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
         } else {
             // The notification is otherwise the only thing that starts the
             // slide; were it ever dropped, the bar would never come up.
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.revealBackstop) { [weak self] in
+            let backstop = DispatchWorkItem { [weak self] in
                 self?.reveal(token)
             }
+            revealBackstopWorkItem = backstop
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.revealBackstop, execute: backstop)
         }
     }
 
@@ -525,14 +608,17 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
     private func reveal(_ token: Int) {
         guard awaitingScreen == token, phase == .showing(token), let panel = window else { return }
         awaitingScreen = nil
-        let presented = BarResizeGeometry.presentedContentFrame(panelSize: panel.frame.size)
-        slide(to: presented, duration: Self.showDuration, timing: Self.showTiming) { [weak self] in
+        revealBackstopWorkItem?.cancel()
+        revealBackstopWorkItem = nil
+
+        let finish: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             self.settle(token) {
                 self.phase = .shown
+                BarClickRouter.shared.markFramesDirty()
                 // The surface was below the window when the shadow was last
-                // worked out.
-                panel.invalidateShadow()
+                // worked out. Skip when the panel draws no AppKit shadow (macOS 26+ glass).
+                if panel.hasShadow { panel.invalidateShadow() }
                 self.root.syncHoverToPointer()
                 // The panel can lose key focus while it is still animating up, and
                 // windowDidResignKey ignores that because the bar is not .shown yet.
@@ -543,6 +629,18 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
                 }
             }
         }
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            fade(panel: panel, to: 1, duration: Self.reduceMotionDuration, then: finish)
+            return
+        }
+
+        let presented = BarResizeGeometry.presentedContentFrame(panelSize: panel.frame.size)
+        let distance = presented.origin.y - root.surface.frame.origin.y
+        let duration = Self.proportionalDuration(Self.showDuration,
+                                                 distance: distance,
+                                                 fullDistance: presented.height)
+        slide(to: presented, duration: duration, timing: Self.showTiming, then: finish)
     }
 
     func hide() {
@@ -558,15 +656,28 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
         phase = .hiding(token)
         let presented = BarResizeGeometry.presentedContentFrame(panelSize: panel.frame.size)
 
-        slide(to: presented.offsetBy(dx: 0, dy: -presented.height),
-              duration: Self.hideDuration, timing: Self.hideTiming) { [weak self] in
+        let finish: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             self.settle(token) {
                 panel.orderOut(nil)
+                if panel.alphaValue != 1 { panel.alphaValue = 1 }
                 self.phase = .hidden
+                ClipboardStore.shared.setBarVisible(false)
                 AppController.shared.barDidHide()
             }
         }
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            fade(panel: panel, to: 0, duration: Self.reduceMotionDuration, then: finish)
+            return
+        }
+
+        let target = presented.offsetBy(dx: 0, dy: -presented.height)
+        let distance = target.origin.y - root.surface.frame.origin.y
+        let duration = Self.proportionalDuration(Self.hideDuration,
+                                                 distance: distance,
+                                                 fullDistance: presented.height)
+        slide(to: target, duration: duration, timing: Self.hideTiming, then: finish)
     }
 
     /// True while the bar is sliding away. A show that arrives now turns it
@@ -590,8 +701,15 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
         let surface = root.surface
         guard let layer = surface.layer, layer.animationKeys()?.isEmpty == false,
               let shown = layer.presentation() else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         layer.removeAllAnimations()
-        surface.frame = shown.frame
+        if surface.frame.size == shown.frame.size {
+            surface.setFrameOrigin(shown.frame.origin)
+        } else {
+            surface.frame = shown.frame
+        }
+        CATransaction.commit()
     }
 
     /// Moves the surface with Core Animation rather than a per-frame timer on
@@ -609,9 +727,37 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
             ctx.duration = duration
             ctx.timingFunction = timing
             ctx.allowsImplicitAnimation = true
-            root.surface.frame = frame
-        }, completionHandler: { DispatchQueue.main.async(execute: finish) })
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05, execute: finish)
+            if root.surface.frame.size == frame.size {
+                root.surface.setFrameOrigin(frame.origin)
+            } else {
+                root.surface.frame = frame
+            }
+        }, completionHandler: {
+            MainActor.assumeIsolated { finish() }
+        })
+        scheduleSettleBackstop(after: duration + 0.05, finish: finish)
+    }
+
+    private func fade(panel: NSWindow,
+                      to alpha: CGFloat,
+                      duration: TimeInterval,
+                      then finish: @escaping @MainActor @Sendable () -> Void) {
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = Self.reduceMotionTiming
+            panel.animator().alphaValue = alpha
+        }, completionHandler: {
+            MainActor.assumeIsolated { finish() }
+        })
+        scheduleSettleBackstop(after: duration + 0.05, finish: finish)
+    }
+
+    private func scheduleSettleBackstop(after delay: TimeInterval,
+                                        finish: @escaping @MainActor @Sendable () -> Void) {
+        settleBackstop?.cancel()
+        let work = DispatchWorkItem { finish() }
+        settleBackstop = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Lays the bar out and draws it while it is off screen, on the display it
@@ -622,8 +768,16 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
     func layoutHidden() {
         guard phase == .hidden, let panel = window, let screen = Self.targetScreen() else { return }
         let frame = BarResizeGeometry.panelFrame(for: Settings.shared.barHeight, in: screen.visibleFrame)
-        panel.setFrame(frame, display: false)
-        root.surface.frame = BarResizeGeometry.presentedContentFrame(panelSize: frame.size)
+        let presented = BarResizeGeometry.presentedContentFrame(panelSize: frame.size)
+        if panel.frame != frame {
+            panel.setFrame(frame, display: false)
+        }
+        if root.surface.frame != presented {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            root.surface.frame = presented
+            CATransaction.commit()
+        }
         root.layoutSubtreeIfNeeded()
         root.displayIfNeeded()
     }
@@ -641,9 +795,13 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
         _ = beginTransition()
         phase = .hidden
         awaitingScreen = nil
+        ClipboardStore.shared.setBarVisible(false)
         root.surface.layer?.removeAllAnimations()
         root.clearHover()
-        window?.orderOut(nil)
+        if let panel = window {
+            panel.orderOut(nil)
+            if panel.alphaValue != 1 { panel.alphaValue = 1 }
+        }
     }
 
     var searchOwnsFirstResponder: Bool {
@@ -714,6 +872,7 @@ final class BarWindowController: NSWindowController, NSWindowDelegate {
         root.surface.frame = BarResizeGeometry.presentedContentFrame(
             panelSize: frame.size
         )
+        BarClickRouter.shared.markFramesDirty()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {

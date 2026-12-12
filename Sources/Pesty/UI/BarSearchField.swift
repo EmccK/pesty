@@ -100,8 +100,13 @@ struct NativeBarSearchField: NSViewRepresentable {
             )
         }
         // A dynamic NSColor only follows appearance changes if it is reassigned
-        // after the resolve; the field caches the resolved color at draw time.
-        field.textColor = Theme.chromeTextPrimaryNSColor
+        // after the resolve; only do so when the effective appearance actually
+        // changed so typing and animations don't trigger redundant cell redraws.
+        let appearanceName = field.effectiveAppearance.name
+        if context.coordinator.lastAppearanceName != appearanceName {
+            context.coordinator.lastAppearanceName = appearanceName
+            field.textColor = Theme.chromeTextPrimaryNSColor
+        }
     }
 
     static func dismantleNSView(_ field: NSTextField, coordinator: Coordinator) {
@@ -112,6 +117,7 @@ struct NativeBarSearchField: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: NativeBarSearchField
+        var lastAppearanceName: NSAppearance.Name?
 
         init(parent: NativeBarSearchField) {
             self.parent = parent

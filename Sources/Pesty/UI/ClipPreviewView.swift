@@ -3,6 +3,10 @@ import SwiftUI
 struct ClipPreviewView: View {
     let item: ClipItem
 
+    @State private var loadedImage: NSImage?
+    @State private var loadedText: String?
+    @State private var isLoaded = false
+
     private var store: ClipboardStore { ClipboardStore.shared }
 
     var body: some View {
@@ -32,20 +36,24 @@ struct ClipPreviewView: View {
         }
         .padding(20)
         .frame(minWidth: 400, minHeight: 260)
+        .task(id: item.id) { await loadContent() }
     }
 
     @ViewBuilder
     private var preview: some View {
         switch item.type {
         case .image:
-            if let image = store.loadImage(for: item) {
+            if let image = loadedImage ?? ClipPreviewProvider.cachedImage(for: item) {
                 Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+            } else if isLoaded {
                 unavailable(L("The original image is no longer available."))
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         case .color:
             VStack(alignment: .leading, spacing: 12) {
@@ -69,15 +77,56 @@ struct ClipPreviewView: View {
                 }
             }
         case .text, .richText, .link:
-            if let text = store.fullText(for: item), !text.isEmpty {
+            if let text = loadedText ?? item.text, !text.isEmpty {
                 Text(text)
                     .font(.system(size: 14))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
+            } else if isLoaded {
                 unavailable(L("This clip has no text to preview."))
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    /// Loads full images and spilled text blobs once off the main thread so
+    /// opening and live-resizing the Preview window never hits disk in `body`.
+    private func loadContent() async {
+        isLoaded = false
+        switch item.type {
+        case .image:
+            loadedText = nil
+            if let url = store.imageURL(for: item) {
+                loadedImage = await Task.detached(priority: .userInitiated) {
+                    NSImage(contentsOf: url)
+                }.value
+            } else {
+                loadedImage = nil
+            }
+        case .text, .richText, .link:
+            loadedImage = nil
+            if item.textFileName == nil, let inline = item.text {
+                loadedText = inline
+            } else if let name = item.textFileName {
+                let url = store.blobsDirectory.appendingPathComponent(name)
+                let fallback = item.text ?? item.textPrefix
+                loadedText = await Task.detached(priority: .userInitiated) {
+                    guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                          let string = String(data: data, encoding: .utf8) else {
+                        return fallback
+                    }
+                    return string
+                }.value
+            } else {
+                loadedText = item.text ?? item.textPrefix
+            }
+        case .color, .file:
+            loadedImage = nil
+            loadedText = nil
+        }
+        isLoaded = true
     }
 
     private func unavailable(_ message: String) -> some View {

@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import Combine
 
 struct SettingsView: View {
     @State private var tab: Tab = .general
@@ -148,8 +147,7 @@ private struct GeneralSettings: View {
     #if !MAS
     @State private var accessibilityGranted = AXIsProcessTrusted()
     @State private var requestedGrant = false
-
-    private let poll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    @State private var windowVisible = true
     #endif
 
     var body: some View {
@@ -291,10 +289,35 @@ private struct GeneralSettings: View {
         }
         .formStyle(.grouped)
         #if !MAS
-        .onAppear { accessibilityGranted = AXIsProcessTrusted() }
-        .onReceive(poll) { _ in
-            let now = AXIsProcessTrusted()
-            if now != accessibilityGranted { accessibilityGranted = now }
+        .onAppear {
+            windowVisible = true
+            accessibilityGranted = AXIsProcessTrusted()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if (note.object as? NSWindow)?.title == L("Pesty Settings") {
+                windowVisible = true
+                let now = AXIsProcessTrusted()
+                if now != accessibilityGranted { accessibilityGranted = now }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if (note.object as? NSWindow)?.title == L("Pesty Settings") {
+                windowVisible = false
+            }
+        }
+        .task(id: windowVisible && !accessibilityGranted) {
+            // Only poll while the Settings window is open and Accessibility is
+            // still ungranted; once granted or closed, zero background timer work runs.
+            guard windowVisible && !accessibilityGranted else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { break }
+                let now = AXIsProcessTrusted()
+                if now != accessibilityGranted {
+                    accessibilityGranted = now
+                    if now { break }
+                }
+            }
         }
         #endif
     }

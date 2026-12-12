@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Observation
 import os
 
@@ -52,7 +53,10 @@ final class ClipboardStore {
     /// Boards carry no clips of their own any more: membership lives on the
     /// clip as `ClipItem.list`.
     private(set) var pinboards: [Pinboard] = [] {
-        didSet { invalidateVisibleItems() }
+        didSet {
+            rebuildPinboardColorIndex()
+            invalidateVisibleItems()
+        }
     }
 
     private var undoStack = ClipUndoStack()
@@ -97,6 +101,20 @@ final class ClipboardStore {
     /// changing one value instead of rewriting the clips.
     private(set) var presentationDate = Date()
 
+    /// Incremented only on in-place strip edits while the bar is on screen
+    /// (deletes, undo, live captures, pin toggles), giving the strip an O(1)
+    /// animation key instead of diffing `[UUID]` across search/tab/hidden updates.
+    private(set) var stripAnimationToken = 0
+    @ObservationIgnored private(set) var isBarVisible = false
+
+    func setBarVisible(_ visible: Bool) {
+        isBarVisible = visible
+    }
+
+    private func bumpStripAnimationIfVisible() {
+        if isBarVisible { stripAnimationToken &+= 1 }
+    }
+
     private var storeURL: URL
     private var imagesDir: URL
     private var blobsDir: URL
@@ -104,9 +122,10 @@ final class ClipboardStore {
     private var saveWorkItem: DispatchWorkItem?
 
     private var fileWatch: DispatchSourceFileSystemObject?
-    /// Bytes of the last snapshot this process wrote, so the file watch can
-    /// tell this app's own save from another Mac's.
-    private nonisolated static let lastWritten = OSAllocatedUnfairLock<Data?>(initialState: nil)
+    /// SHA-256 digest of the last snapshot this process wrote, so the file watch
+    /// can tell this app's own save from another Mac's without retaining a full
+    /// duplicate copy of `store.json` in memory.
+    private nonisolated static let lastWrittenDigest = OSAllocatedUnfairLock<SHA256.Digest?>(initialState: nil)
 
     /// Clip and board ids deleted here, with when. Another Mac merging this
     /// file drops them instead of syncing them back.
@@ -173,6 +192,20 @@ final class ClipboardStore {
         return pinboards.first(where: { $0.id == list })
     }
 
+    /// O(1) board color lookup for cards, kept in sync with `pinboards`.
+    /// Reading `pinboards.count` registers observation so recoloring a board
+    /// still updates the strip without scanning the array per card.
+    func pinboardColorHex(for id: UUID) -> String? {
+        _ = pinboards.count
+        return cachedPinboardColors[id]
+    }
+
+    private func rebuildPinboardColorIndex() {
+        var map = [UUID: String](minimumCapacity: pinboards.count)
+        for board in pinboards { map[board.id] = board.colorHex }
+        cachedPinboardColors = map
+    }
+
     /// Cached result of the `source` + `searchText` projection over the store's
     /// clips.
     ///
@@ -195,6 +228,7 @@ final class ClipboardStore {
     /// one cache whose invalidation means "the strip changed".
     @ObservationIgnored private var cachedVisibleIndex: [UUID: Int] = [:]
     @ObservationIgnored private var cachedVisibleIDs: [UUID] = []
+    @ObservationIgnored private var cachedPinboardColors: [UUID: String] = [:]
     @ObservationIgnored private var indexByID: [UUID: Int] = [:]
     @ObservationIgnored private var indexByContent: [UInt64: Int] = [:]
     @ObservationIgnored private var indexIsStale = true
@@ -203,6 +237,10 @@ final class ClipboardStore {
     /// state, assigning it invalidated every card in the strip - which is what
     /// the per-clip flag exists to avoid.
     @ObservationIgnored private var selectionFlags: [UUID: SelectionFlag] = [:]
+    /// The small set of clip IDs whose `SelectionFlag.isSelected` is currently
+    /// `true`, making single-selection arrow navigation O(1) instead of walking
+    /// every entry in `selectionFlags`.
+    @ObservationIgnored private var activeSelectedIDs: Set<UUID> = []
     private let saveQueue = DispatchQueue(label: "pesty.save", qos: .utility)
 
     private func invalidateVisibleItems() {
@@ -224,7 +262,9 @@ final class ClipboardStore {
                 .sorted { ($0.pinnedAt ?? $0.createdAt) > ($1.pinnedAt ?? $1.createdAt) }
         }
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let result = q.isEmpty ? base : base.filter { $0.searchTextLowercased.contains(q) }
+        // Both haystack and query are already lowercased; literal matching skips
+        // Unicode canonical-equivalence normalization on every keystroke.
+        let result = q.isEmpty ? base : base.filter { $0.searchTextLowercased.range(of: q, options: .literal) != nil }
         cachedVisibleItems = result
         var index = [UUID: Int](minimumCapacity: result.count)
         var ids: [UUID] = []
@@ -243,17 +283,25 @@ final class ClipboardStore {
         return cachedVisibleIDs
     }
 
+    /// O(1) lookup for a clip currently in `visibleItems`.
+    func visibleItem(withID id: UUID) -> ClipItem? {
+        let items = visibleItems
+        guard let idx = cachedVisibleIndex[id], items.indices.contains(idx) else { return nil }
+        return items[idx]
+    }
+
     var selectedItem: ClipItem? {
         guard let id = selectedID else { return nil }
-        let items = visibleItems
-        guard let idx = cachedVisibleIndex[id] else { return nil }
-        return items[idx]
+        return visibleItem(withID: id)
     }
 
     // MARK: - Capture
 
     func addCaptured(_ item: ClipItem) {
         var incoming = item
+        if let bundleID = incoming.sourceBundleID {
+            AppIconProvider.warmCache(for: [bundleID])
+        }
         // A fresh capture is a new history entry, so it carries no pin. Copying
         // something that is already on a board does not unpin it - the record
         // that gets bumped to the front keeps its `list`.
@@ -265,6 +313,7 @@ final class ClipboardStore {
             existing.createdAt = incoming.createdAt
             existing.refreshDerivedState()
             items.insert(existing, at: 0)
+            bumpStripAnimationIfVisible()
             if source == .history && searchText.isEmpty && multiSelectedIDs.isEmpty {
                 selectedID = existing.id
                 selectionAnchorID = existing.id
@@ -275,6 +324,7 @@ final class ClipboardStore {
         items.insert(incoming, at: 0)
         spill(&items[0])
         trimHistory()
+        bumpStripAnimationIfVisible()
         if source == .history && searchText.isEmpty && multiSelectedIDs.isEmpty {
             selectedID = incoming.id
             selectionAnchorID = incoming.id
@@ -300,6 +350,7 @@ final class ClipboardStore {
         promoted.createdAt = date
         promoted.refreshDerivedState()
         items.insert(promoted, at: 0)
+        bumpStripAnimationIfVisible()
         scheduleSave()
     }
 
@@ -434,6 +485,7 @@ final class ClipboardStore {
             selectionAnchorID = selectedID
         }
         reconcileMultiSelection()
+        bumpStripAnimationIfVisible()
         scheduleSave()
     }
 
@@ -451,6 +503,7 @@ final class ClipboardStore {
         recordTombstones(ids)
         releaseFiles(of: cleared)
         reconcileMultiSelection()
+        bumpStripAnimationIfVisible()
         scheduleSave()
     }
 
@@ -488,6 +541,7 @@ final class ClipboardStore {
             selectionAnchorID = id
         }
         reconcileMultiSelection()
+        bumpStripAnimationIfVisible()
         scheduleSave()
         return true
     }
@@ -605,6 +659,7 @@ final class ClipboardStore {
         guard items[index].list != boardID else { return }
         items[index].list = boardID
         items[index].pinnedAt = Date()
+        bumpStripAnimationIfVisible()
         scheduleSave()
     }
 
@@ -614,6 +669,7 @@ final class ClipboardStore {
         guard items[index].list != nil else { return }
         items[index].list = nil
         items[index].pinnedAt = nil
+        bumpStripAnimationIfVisible()
         scheduleSave()
     }
 
@@ -722,6 +778,7 @@ final class ClipboardStore {
         retentionPrunedRecordNames.remove(item.id.uuidString)
         if selectedItem == nil { selectFirst() }
         reconcileMultiSelection()
+        bumpStripAnimationIfVisible()
         scheduleSave()
         return true
     }
@@ -759,35 +816,51 @@ final class ClipboardStore {
     func selectionFlag(for id: UUID) -> SelectionFlag {
         if let flag = selectionFlags[id] { return flag }
         let flag = SelectionFlag()
-        flag.isSelected = isSelected(id)
-        var flags = selectionFlags
-        flags[id] = flag
-        selectionFlags = flags
+        let selected = isSelected(id)
+        flag.isSelected = selected
+        selectionFlags[id] = flag
+        if selected { activeSelectedIDs.insert(id) }
         return flag
     }
 
+    /// Updates only the flags whose state actually flipped (`O(1)` for normal
+    /// single-selection arrow navigation instead of scanning every cached flag).
     private func refreshSelectionFlags() {
-        let onIDs: Set<UUID> = multiSelectedIDs.isEmpty
-            ? Set(selectedID.map { [$0] } ?? [])
-            : multiSelectedIDs
-        if cachedVisibleItems != nil, !cachedVisibleIDs.isEmpty {
-            let center = selectedID.flatMap { cachedVisibleIndex[$0] } ?? 0
-            let lower = max(0, center - 8)
-            let upper = min(cachedVisibleIDs.count, center + 32)
-            var flags = selectionFlags
-            var grew = false
-            for id in cachedVisibleIDs[lower..<upper] where flags[id] == nil {
-                let flag = SelectionFlag()
-                flag.isSelected = onIDs.contains(id)
-                flags[id] = flag
-                grew = true
+        if multiSelectedIDs.isEmpty {
+            let target = selectedID
+            if activeSelectedIDs.count == 1, let only = activeSelectedIDs.first, only == target {
+                if let target, let flag = selectionFlags[target], !flag.isSelected {
+                    flag.isSelected = true
+                }
+                return
             }
-            if grew { selectionFlags = flags }
+            for oldID in activeSelectedIDs where oldID != target {
+                if let flag = selectionFlags[oldID], flag.isSelected {
+                    flag.isSelected = false
+                }
+            }
+            activeSelectedIDs.removeAll(keepingCapacity: true)
+            if let target {
+                activeSelectedIDs.insert(target)
+                if let flag = selectionFlags[target], !flag.isSelected {
+                    flag.isSelected = true
+                }
+            }
+            return
         }
-        for (id, flag) in selectionFlags {
-            let on = onIDs.contains(id)
-            if flag.isSelected != on { flag.isSelected = on }
+
+        let targetIDs = multiSelectedIDs
+        for oldID in activeSelectedIDs where !targetIDs.contains(oldID) {
+            if let flag = selectionFlags[oldID], flag.isSelected {
+                flag.isSelected = false
+            }
         }
+        for newID in targetIDs where !activeSelectedIDs.contains(newID) {
+            if let flag = selectionFlags[newID], !flag.isSelected {
+                flag.isSelected = true
+            }
+        }
+        activeSelectedIDs = targetIDs
     }
 
     var effectiveSelectionIDs: Set<UUID> {
@@ -978,17 +1051,24 @@ final class ClipboardStore {
     }
 
     /// Deletes the files a batch of removed clips owns, keeping anything a
-    /// surviving clip or an undoable deletion still uses.
+    /// surviving clip or an undoable deletion still uses. Unlinking runs on
+    /// `saveQueue` so bulk deletes and Clear History never stall the main thread.
     private func releaseFiles(of removed: [ClipItem]) {
         guard !removed.isEmpty else { return }
         let live = liveFileNames()
-        let fm = FileManager.default
+        var urls: [URL] = []
+        urls.reserveCapacity(removed.count)
         for item in removed {
             for blob in item.blobFileNames where !live.contains(blob) {
-                try? fm.removeItem(at: blobsDir.appendingPathComponent(blob))
+                urls.append(blobsDir.appendingPathComponent(blob))
             }
             guard let image = item.imageFileName, !live.contains(image) else { continue }
-            try? fm.removeItem(at: imagesDir.appendingPathComponent(image))
+            urls.append(imagesDir.appendingPathComponent(image))
+        }
+        guard !urls.isEmpty else { return }
+        saveQueue.async {
+            let fm = FileManager.default
+            for url in urls { try? fm.removeItem(at: url) }
         }
     }
 
@@ -1062,8 +1142,14 @@ final class ClipboardStore {
     /// Drops the blobs an edit replaced, unless something else still points at them.
     private func deleteBlobsIfUnused(_ names: [String?]) {
         let live = liveFileNames()
-        for case let name? in names where !live.contains(name) {
-            try? FileManager.default.removeItem(at: blobsDir.appendingPathComponent(name))
+        let urls = names.compactMap { name -> URL? in
+            guard let name, !live.contains(name) else { return nil }
+            return blobsDir.appendingPathComponent(name)
+        }
+        guard !urls.isEmpty else { return }
+        saveQueue.async {
+            let fm = FileManager.default
+            for url in urls { try? fm.removeItem(at: url) }
         }
     }
 
@@ -1148,18 +1234,20 @@ final class ClipboardStore {
             launchNotice = L("Your clipboard history was unreadable and has been set aside as %@.", name)
             return
         }
-        items = snap.items
-        pinboards = snap.pinboards
-        tombstones = snap.deleted
+        var loadedBoards = snap.pinboards
         // Boards used to be created in one fixed blue that predates the
         // palette. Moving them onto the palette's blue keeps every board
         // showing a selected swatch, and the two are close enough that no board
         // visibly changes color.
-        for i in pinboards.indices where pinboards[i].colorHex.uppercased() == "#5B8DEF" {
-            pinboards[i].colorHex = "#007AFF"
+        for i in loadedBoards.indices where loadedBoards[i].colorHex.uppercased() == "#5B8DEF" {
+            loadedBoards[i].colorHex = "#007AFF"
         }
-        items.sort { $0.createdAt > $1.createdAt }
-        Self.unpinOrphanedClips(&items, boards: pinboards)
+        var loadedItems = snap.items
+        loadedItems.sort { $0.createdAt > $1.createdAt }
+        Self.unpinOrphanedClips(&loadedItems, boards: loadedBoards)
+        pinboards = loadedBoards
+        items = loadedItems
+        tombstones = snap.deleted
         if spillPendingRichText() { saveNow() }
         selectFirst()
 
@@ -1229,7 +1317,8 @@ final class ClipboardStore {
 
     private nonisolated static func write(_ snapshot: Snapshot, to url: URL) {
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        lastWritten.withLock { $0 = data }
+        let digest = SHA256.hash(data: data)
+        lastWrittenDigest.withLock { $0 = digest }
         try? data.write(to: url, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
@@ -1270,6 +1359,7 @@ final class ClipboardStore {
         spillPendingRichText()
         if selectedID == nil { selectFirst() }
         reconcileMultiSelection()
+        bumpStripAnimationIfVisible()
         scheduleSave()
     }
 
@@ -1289,6 +1379,7 @@ final class ClipboardStore {
         releaseFiles(of: removed)
         if let sel = selectedID, set.contains(sel) { selectFirst() }
         reconcileMultiSelection()
+        bumpStripAnimationIfVisible()
         scheduleSave()
     }
 
@@ -1445,13 +1536,18 @@ final class ClipboardStore {
             // first: returning early used to leave the watch dead for the rest
             // of the session.
             self.startWatching()
-            guard let data = try? Data(contentsOf: self.storeURL) else { return }
-            // This app's own save lands here too. Comparing bytes is a memcmp;
-            // decoding is not, and merging our own file back in would answer
-            // the other Mac's saves with saves of our own.
-            if data == Self.lastWritten.withLock({ $0 }) { return }
-            guard let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
-            self.mergeExternal(snap)
+            let url = self.storeURL
+            // Read, hash-check, and decode off the main thread so iCloud Drive
+            // sync events never hitch the bar.
+            self.saveQueue.async { [weak self] in
+                guard let data = try? Data(contentsOf: url) else { return }
+                let digest = SHA256.hash(data: data)
+                if digest == Self.lastWrittenDigest.withLock({ $0 }) { return }
+                guard let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
+                DispatchQueue.main.async {
+                    self?.mergeExternal(snap)
+                }
+            }
         }
         src.setCancelHandler { close(fd) }
         src.resume()

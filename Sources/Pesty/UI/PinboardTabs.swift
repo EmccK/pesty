@@ -311,19 +311,18 @@ private struct TabLabel: View {
         .contentShape(Capsule())
     }
 
-    @ViewBuilder
     private var capsule: some View {
-        if isDropTarget {
-            Capsule().fill(Theme.selection.opacity(0.28))
-        } else if !collapsed && (selected || hovered) {
-            // Paste drops the selection capsule in the collapsed state: with the
-            // labels gone a capsule would just be a large gray blob around one
-            // dot. The running source is indicated by its position in the row,
-            // not by the pill. While the row is open, hovering lifts a tab into
-            // a capsule of its own - lighter than the selection, so the two never
-            // read as the same state.
-            Capsule().fill(selected ? Theme.pillBG : Theme.pillHover)
+        let showsPill = isDropTarget || (!collapsed && (selected || hovered))
+        let fill: Color = if isDropTarget {
+            Theme.selection.opacity(0.28)
+        } else if selected {
+            Theme.pillBG
+        } else {
+            Theme.pillHover
         }
+        return Capsule()
+            .fill(fill)
+            .opacity(showsPill ? 1 : 0)
     }
 }
 

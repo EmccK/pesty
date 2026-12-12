@@ -4,15 +4,23 @@ import SwiftUI
 // MARK: - Swatches
 
 /// The small circle a board's color shows up as inside ordinary menu items and
-/// in the tab row.
+/// in the tab row. Cached per `(hex, size)` so card context menus never redraw
+/// swatch images repeatedly.
+@MainActor
 enum PinboardSwatch {
+    private static var cache: [String: NSImage] = [:]
+
     static func dot(hex: String, size: CGFloat = 12) -> NSImage {
+        let key = "\(hex)|\(size)"
+        if let cached = cache[key] { return cached }
         let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
             (NSColor(hex: hex) ?? .systemGray).setFill()
             NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5)).fill()
             return true
         }
         image.isTemplate = false
+        if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = image
         return image
     }
 }

@@ -7,37 +7,35 @@ struct ClipCardView: View {
     /// Square side in points, handed down by the strip so every card grows and
     /// shrinks with the bar the same way Paste's do.
     let side: CGFloat
-
-    private var index: Int { store.visibleIndex(of: item.id) }
+    let isHistory: Bool
+    let boardColorHex: String?
+    let quickPasteNumber: String?
 
     @State private var preview: NSImage?
     @State private var previewFailed = false
     @State private var fileInfo: ClipPreviewProvider.FileInfo?
-    private var store: ClipboardStore { ClipboardStore.shared }
-    private var settings: Settings { Settings.shared }
+    @State private var loadedPixelSize: CGSize?
+    /// Populated only for an unseen app bundle ID whose icon was not yet warmed.
+    /// Warmed icons resolve synchronously from `AppIconProvider` on frame 1
+    /// without mutating `@State` or triggering a second render pass.
+    @State private var asyncBandStyle: AppIconProvider.BandStyle?
 
     private var bandHeight: CGFloat {
         max(Theme.bandMinHeight, side * Theme.bandHeightRatio)
     }
 
-    /// The card's own color: the dominant color of the app the clip came from,
-    /// which is what makes Paste's strip read as a row of colored cards.
-    ///
-    /// Resolved once per card instead of inside the body: a body evaluation
-    /// happens on hover, on selection, and on every scroll-driven size pass,
-    /// and this lookup is a cache probe whose miss rasterizes a whole icon.
-    @State private var bandColor = Color(nsColor: AppIconProvider.neutral)
+    private var resolvedBandStyle: AppIconProvider.BandStyle {
+        if let cached = AppIconProvider.cachedBandStyle(
+            forBundleID: item.sourceBundleID,
+            boardColorHex: boardColorHex
+        ) {
+            return cached
+        }
+        return asyncBandStyle ?? AppIconProvider.neutralBandStyle
+    }
 
-    /// Set when the band is too light to carry white text - the palette's
-    /// yellow, and the odd bright app icon. Decided once per band color rather
-    /// than per render, since it needs the color converted back to sRGB.
-    @State private var bandNeedsDarkText = false
-
-    /// "⌘3"-style label for the first nine visible cards, otherwise nil.
-    private var quickPasteHint: String? {
-        let position = index
-        guard position < 9 else { return nil }
-        return "\(position + 1)"
+    private var needsMediaLoader: Bool {
+        item.type == .image || item.type == .file
     }
 
     /// The card's own face: band, content, rounded corners. Shared by `body` and
@@ -57,27 +55,43 @@ struct ClipCardView: View {
 
     var body: some View {
         cardSurface
-        .contentShape(Rectangle())
-        // Clicks are routed by `BarPanel.sendEvent` — see `BarClickRouter`.
-        .onDrag {
-            ClipDragProvider.make(for: item)
-        } preview: {
-            // The drag image is the card's own surface, not the view.
-            // Snapshotting the view took everything stacked *behind* it along:
-            // the 4 pt selection ring, whose corner radius is
-            // `cardCorner + selectedCardRing` and therefore not concentric with
-            // the card's, plus the hover stroke and the shadow. The two arcs
-            // showed as a blue crescent at each corner - the "corners look
-            // wrong" that only ever appeared on a selected card.
-            cardSurface
+            .contentShape(Rectangle())
+            // Clicks are routed by `BarPanel.sendEvent` — see `BarClickRouter`.
+            .onDrag {
+                ClipDragProvider.make(for: item)
+            } preview: {
+                // The drag image is the card's own surface, not the view.
+                // Snapshotting the view took everything stacked *behind* it along:
+                // the 4 pt selection ring, whose corner radius is
+                // `cardCorner + selectedCardRing` and therefore not concentric with
+                // the card's, plus the hover stroke and the shadow.
+                cardSurface
+            }
+            .contextMenu { ClipCardContextMenu(item: item) }
+            .background {
+                if needsMediaLoader {
+                    Color.clear
+                        .task(id: item.id) { await loadPreview() }
+                }
+            }
+            .onAppear { ensureBandStyleLoaded() }
+            .onChange(of: item.sourceBundleID) { _, _ in
+                asyncBandStyle = nil
+                ensureBandStyleLoaded()
+            }
+    }
+
+    private func ensureBandStyleLoaded() {
+        guard boardColorHex == nil,
+              let bundleID = item.sourceBundleID,
+              AppIconProvider.cachedBandStyle(forBundleID: bundleID, boardColorHex: nil) == nil else {
+            return
         }
-        .contextMenu { menu }
-        .task(id: item.id) { await loadPreview() }
-        .onAppear { resolveBandColor() }
-        .onChange(of: item.sourceBundleID) { _, _ in resolveBandColor() }
-        // Recoloring a board, or moving the strip into one, changes the band
-        // without changing the clip.
-        .onChange(of: boardColorHex) { _, _ in resolveBandColor() }
+        AppIconProvider.resolveAsync(forBundleID: bundleID) { style in
+            if asyncBandStyle != style {
+                asyncBandStyle = style
+            }
+        }
     }
 
     /// The colored header band: the clip's type and when it was copied on the
@@ -88,15 +102,18 @@ struct ClipCardView: View {
     /// read by when - and the icon goes with it: a pinned clip belongs to the
     /// board rather than to the app it happened to be copied from.
     private var band: some View {
-        ZStack(alignment: .topLeading) {
-            bandColor
+        let style = resolvedBandStyle
+        let primaryText = style.needsDarkText ? Theme.bandTextOnLight : Theme.bandTextPrimary
+        let secondaryText = style.needsDarkText ? Theme.bandTextSecondaryOnLight : Theme.bandTextSecondary
+        return ZStack(alignment: .topLeading) {
+            style.color
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(bandTitle)
                         .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(bandPrimaryText)
+                        .foregroundStyle(primaryText)
                     if isHistory {
-                        ClipAgeLabel(createdAt: item.createdAt, color: bandSecondaryText)
+                        ClipAgeLabel(createdAt: item.createdAt, color: secondaryText)
                     }
                 }
                 .lineLimit(1)
@@ -115,9 +132,9 @@ struct ClipCardView: View {
             if showsSourceIcon {
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
-                    Image(nsImage: AppIconProvider.icon(forBundleID: item.sourceBundleID))
+                    Image(nsImage: AppIconProvider.cachedIcon(forBundleID: item.sourceBundleID) ?? AppIconProvider.generic)
                         .resizable()
-                        .interpolation(.high)
+                        .interpolation(.medium)
                         .frame(width: bandHeight, height: bandHeight)
                 }
             }
@@ -137,15 +154,6 @@ struct ClipCardView: View {
         return cardTypeLabel
     }
 
-    /// History is a log of what came from where and when, so the band carries
-    /// the source app and the age. A pinboard carries neither: a pinned clip
-    /// belongs to the board rather than to the app it was copied from, and it is
-    /// read by what it is, not by when it arrived.
-    private var isHistory: Bool {
-        if case .history = store.source { return true }
-        return false
-    }
-
     /// Whether the band ends with the source app's icon.
     ///
     /// A pinned clip keeps its board's band everywhere - that is what makes the
@@ -154,30 +162,6 @@ struct ClipCardView: View {
     /// too, leaving the age as the only thing history adds.
     private var showsSourceIcon: Bool {
         isHistory && !item.isPinned
-    }
-
-    /// The color of the board this clip belongs to, if it is on one.
-    ///
-    /// A pinned clip wears its board's color, not the color of the app it was
-    /// copied from: the band is what tells you which board you are looking at,
-    /// and Paste uses the same color on every card in a board. That holds in
-    /// history too - a pinned clip keeps its board's band there, so the same
-    /// clip looks the same in both places and only gains the age. Read in the
-    /// body so that pinning, unpinning, or recoloring the board re-resolves
-    /// the band.
-    private var boardColorHex: String? {
-        if case .pinboard(let id) = store.source {
-            return store.pinboards.first(where: { $0.id == id })?.colorHex
-        }
-        return store.pinboard(of: item)?.colorHex
-    }
-
-    private var bandPrimaryText: Color {
-        bandNeedsDarkText ? Theme.bandTextOnLight : Theme.bandTextPrimary
-    }
-
-    private var bandSecondaryText: Color {
-        bandNeedsDarkText ? Theme.bandTextSecondaryOnLight : Theme.bandTextSecondary
     }
 
     private var cardTypeLabel: String {
@@ -278,7 +262,7 @@ struct ClipCardView: View {
             if let icon = fileInfo?.icon ?? ClipPreviewProvider.cachedIcon(for: item) {
                 Image(nsImage: icon)
                     .resizable()
-                    .interpolation(.high)
+                    .interpolation(.medium)
                     .frame(width: Theme.fileIconSize, height: Theme.fileIconSize)
                     .opacity(fileInfo?.isMissing == true ? 0.5 : 1)
             } else {
@@ -302,48 +286,55 @@ struct ClipCardView: View {
     }
 
     private func loadPreview() async {
-        // Both lookups hand back what is already cached before they suspend,
-        // so a card that scrolls back into view comes up on the same run loop
-        // pass instead of showing an empty frame and then filling in — the
-        // flash that made the strip look like it was stuttering while it
-        // scrolled.
-        preview = ClipPreviewProvider.cachedImage(for: item)
-        fileInfo = ClipPreviewProvider.cachedFileInfo(for: item)
-        previewFailed = false
+        // Avoid writing `@State` when the cache already holds the image or icon
+        // read synchronously by `body`: mutating `@State` with an already-cached
+        // value would force an unnecessary second render pass while scrolling.
+        if previewFailed { previewFailed = false }
 
         if ClipPreviewProvider.showsImage(item) {
-            if preview == nil {
+            let cached = ClipPreviewProvider.cachedImage(for: item)
+            if cached == nil {
                 let scale = NSScreen.main?.backingScaleFactor ?? 2
-                preview = await ClipPreviewProvider.image(for: item, scale: scale)
+                let loaded = await ClipPreviewProvider.image(for: item, scale: scale)
+                guard !Task.isCancelled else { return }
+                if let loaded {
+                    preview = loaded
+                } else if item.type == .file {
+                    previewFailed = true
+                }
             }
-            guard preview == nil, item.type == .file else { return }
-            previewFailed = true
+            // Populate pixel dimensions off the main actor when not already cached
+            // (for example, an image file decoded via QuickLookThumbnailing).
+            if let url = imageMetadataURL, ImagePixelSize.cached(for: url) == nil {
+                let size = await Task.detached(priority: .utility) {
+                    ImagePixelSize.of(url)
+                }.value
+                guard !Task.isCancelled else { return }
+                if let size, loadedPixelSize != size {
+                    loadedPixelSize = size
+                }
+            } else if let url = imageMetadataURL, let cachedSize = ImagePixelSize.cached(for: url),
+                      loadedPixelSize == nil {
+                // Already cached during thumbnail decode — refresh the footer if it
+                // rendered before the decode completed.
+                if cached == nil { loadedPixelSize = cachedSize }
+            }
+            if !previewFailed { return }
         }
-        guard item.type == .file, fileInfo == nil else { return }
-        fileInfo = await ClipPreviewProvider.fileInfo(for: item)
+
+        guard item.type == .file else { return }
+        let cachedInfo = ClipPreviewProvider.cachedFileInfo(for: item)
+        let resolved = await ClipPreviewProvider.fileInfo(for: item)
+        guard !Task.isCancelled else { return }
+        if let resolved,
+           cachedInfo == nil || resolved.isMissing != cachedInfo?.isMissing {
+            fileInfo = resolved
+        }
     }
 
-    private func resolveBandColor() {
-        // A board's color wins over the source app's: the band says which board
-        // you are in, and every card in a board carries the same one.
-        let color = boardColorHex.flatMap(Color.init(hex:))
-            ?? Color(nsColor: AppIconProvider.dominantColor(forBundleID: item.sourceBundleID))
-        bandColor = color
-        bandNeedsDarkText = Self.isLight(color)
-    }
-
-    /// Whether a band color is too light for white text. The palette's yellow
-    /// is the case this exists for; the threshold sits above orange and green,
-    /// so only bands that would genuinely lose the text flip over.
-    private static func isLight(_ color: Color) -> Bool {
-        guard let rgb = NSColor(color).usingColorSpace(.sRGB) else { return false }
-        func linear(_ c: CGFloat) -> CGFloat {
-            c <= 0.040_45 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
-        }
-        let luminance = 0.2126 * linear(rgb.redComponent)
-            + 0.7152 * linear(rgb.greenComponent)
-            + 0.0722 * linear(rgb.blueComponent)
-        return luminance > 0.55
+    private var imageMetadataURL: URL? {
+        if item.type == .image { return ClipboardStore.shared.imageURL(for: item) }
+        return ClipPreviewProvider.imageFileURL(for: item)
     }
 
     private func placeholder(_ symbol: String) -> some View {
@@ -356,10 +347,8 @@ struct ClipCardView: View {
         ZStack {
             metaLine
                 .frame(maxWidth: .infinity)
-            if let quickPasteHint {
-                QuickPasteHint(id: item.id,
-                               modifier: settings.quickPasteModifierDisplay,
-                               number: quickPasteHint)
+            if let quickPasteNumber {
+                QuickPasteHint(id: item.id, number: quickPasteNumber)
             }
         }
     }
@@ -382,10 +371,6 @@ struct ClipCardView: View {
         }
     }
 
-    private var isSingleImageFile: Bool {
-        ClipPreviewProvider.imageFileURL(for: item) != nil
-    }
-
     /// NSHomeDirectory is the sandbox container in the App Store build, so the
     /// real home comes from the account record instead.
     private static let homePath: String = {
@@ -399,20 +384,36 @@ struct ClipCardView: View {
         return "~" + path.dropFirst(homePath.count)
     }
 
-    /// The footer line is a pure function of the clip, and the strip re-renders
-    /// a card on hover, on selection, and on every scroll pass. Resolving it
-    /// once per clip keeps `ImagePixelSize` and the URL parsing off that path.
+    /// The footer line is read without touching disk on the main thread.
+    /// Image dimensions come strictly from the in-memory `ImagePixelSize` cache
+    /// (populated off-main during capture and thumbnail decode).
     private var metaLeft: String {
-        ClipCardMetaCache.value(for: item) { computeMetaLeft() }
+        switch item.type {
+        case .image:
+            if let size = loadedPixelSize ?? ImagePixelSize.cached(for: item) {
+                return "\(Int(size.width)) × \(Int(size.height))"
+            }
+            return L("Image")
+        case .file:
+            if let imageURL = ClipPreviewProvider.imageFileURL(for: item) {
+                if let size = loadedPixelSize ?? ImagePixelSize.cached(for: imageURL) {
+                    return "\(Int(size.width)) × \(Int(size.height))"
+                }
+                return imageURL.lastPathComponent
+            }
+            return ClipCardMetaCache.value(for: item) { computeCachedMetaLeft() }
+        default:
+            return ClipCardMetaCache.value(for: item) { computeCachedMetaLeft() }
+        }
     }
 
-    private func computeMetaLeft() -> String {
+    private func computeCachedMetaLeft() -> String {
         switch item.type {
         case .text, .richText:
             return L("%ld characters", item.charCount)
         case .link:
             return (item.text ?? item.textPrefix ?? "").replacingOccurrences(of: "https://", with: "")
-                                    .replacingOccurrences(of: "http://", with: "")
+                .replacingOccurrences(of: "http://", with: "")
         case .file:
             guard item.fileURLs.count == 1,
                   let url = item.fileURLs.first.flatMap(URL.init(string:)) else {
@@ -420,25 +421,30 @@ struct ClipCardView: View {
                     .compactMap { URL(string: $0)?.lastPathComponent }
                     .joined(separator: ", ")
             }
-            // An image shows what it is, so its size is the useful fact; a
-            // screenshot's path is a timestamped folder nobody reads. Files
-            // without a preview get the full location instead, since two
-            // documents of the same name differ only by where they live.
-            if isSingleImageFile {
-                guard let size = ImagePixelSize.of(url) else { return url.lastPathComponent }
-                return "\(Int(size.width)) × \(Int(size.height))"
-            }
             return Self.abbreviatedPath(url.path)
         case .image:
-            guard let size = ImagePixelSize.of(item) else { return L("Image") }
-            return "\(Int(size.width)) × \(Int(size.height))"
+            return L("Image")
         case .color:
             return item.colorHex ?? L("Color")
         }
     }
+}
 
-    @ViewBuilder
-    private var menu: some View {
+/// Isolated context menu view so reading `store.multiSelectedIDs`,
+/// `store.pinboards`, and `FormatConverter.canConvert` never registers
+/// observation dependencies on `ClipCardView` itself.
+private struct ClipCardContextMenu: View {
+    let item: ClipItem
+    private var store: ClipboardStore { ClipboardStore.shared }
+
+    private static let writingToolsSupported: Bool = {
+        guard #available(macOS 15.2, *) else { return false }
+        return NSWritingToolsCoordinator.isWritingToolsAvailable
+    }()
+
+    var body: some View {
+        let canConvert = FormatConverter.canConvert(item)
+
         Button { AppController.shared.pasteItem(item) } label: {
             Label(AppController.shared.pasteMenuTitle, systemImage: "doc.on.clipboard")
         }
@@ -451,12 +457,12 @@ struct ClipCardView: View {
         Button { AppController.shared.pasteItem(item, format: .cleanFormatting) } label: {
             Label(L("Paste with Clean Formatting"), systemImage: "paintbrush")
         }
-        .disabled(!FormatConverter.canConvert(item))
+        .disabled(!canConvert)
 
         Button { AppController.shared.pasteItem(item, format: .markdown) } label: {
             Label(L("Paste as Markdown"), systemImage: "number")
         }
-        .disabled(!FormatConverter.canConvert(item))
+        .disabled(!canConvert)
 
         Button { AppController.shared.copyItem(item) } label: {
             Label(L("Copy"), systemImage: "doc.on.doc")
@@ -469,7 +475,7 @@ struct ClipCardView: View {
         }
         .disabled(!isEditable)
 
-        if writingToolsAvailable {
+        if Self.writingToolsSupported && [.text, .richText, .link].contains(item.type) {
             Button { AppController.shared.editItem(item, launchWritingTools: true) } label: {
                 Label(L("Writing Tools"), systemImage: "pencil.and.scribble")
             }
@@ -542,12 +548,6 @@ struct ClipCardView: View {
         [.text, .richText, .link, .color].contains(item.type)
     }
 
-    private var writingToolsAvailable: Bool {
-        guard [.text, .richText, .link].contains(item.type) else { return false }
-        guard #available(macOS 15.2, *) else { return false }
-        return NSWritingToolsCoordinator.isWritingToolsAvailable
-    }
-
     private func renameItem() {
         if let title = TextPrompt.run(title: L("Rename"), message: L("Card title"),
                                       defaultValue: item.customTitle ?? "") {
@@ -580,56 +580,86 @@ private struct ClipAgeLabel: View {
 }
 
 /// Paste keeps cards clean, so the quick-paste number only shows while the
-/// pointer is over the card.
+/// pointer is over the card. Subscribes to a per-id hover flag so moving the
+/// pointer only invalidates the cards whose hover state actually flipped.
 private struct QuickPasteHint: View {
     let id: UUID
-    let modifier: String
     let number: String
 
     var body: some View {
-        let shown = BarHover.shared.clipID == id
+        let shown = BarHover.shared.flag(for: id).isHovered
         HStack(spacing: 3) {
             Spacer(minLength: 0)
-            Text(modifier)
+            Text(Settings.shared.quickPasteModifierDisplay)
                 .font(.system(size: 10, weight: .semibold))
             Text(number)
                 .font(.system(size: 10, weight: .semibold))
         }
         .foregroundStyle(Theme.cardTextTertiary)
         .opacity(shown ? 1 : 0)
+        .animation(.easeOut(duration: 0.1), value: shown)
     }
 }
 
-/// The standard transparency checkerboard drawn behind image clips, in the
-/// palette of the current appearance. A Canvas rather than a tiled image: the
-/// pattern is a handful of rects, and this keeps it resolution independent
-/// without shipping an asset.
+/// The standard transparency checkerboard drawn behind image clips, rendered
+/// from a tiny cached 16×16 pt tiled bitmap per appearance instead of a
+/// per-card Metal `.drawingGroup()` Canvas with hundreds of Path fills.
 private struct CheckerboardBackground: View {
-    var square: CGFloat = 8
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        Canvas { context, size in
-            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Theme.checkerBase))
-            let columns = Int(ceil(size.width / square))
-            let rows = Int(ceil(size.height / square))
-            for row in 0..<max(rows, 0) {
-                for column in 0..<max(columns, 0) where (row + column).isMultiple(of: 2) {
-                    let rect = CGRect(x: CGFloat(column) * square,
-                                      y: CGFloat(row) * square,
-                                      width: square,
-                                      height: square)
-                    context.fill(Path(rect), with: .color(Theme.checkerAlt))
-                }
-            }
-        }
-        .drawingGroup()
+        Image(nsImage: CheckerboardTileCache.tile(isDark: colorScheme == .dark))
+            .resizable(resizingMode: .tile)
     }
 }
 
-/// Footer text per clip, keyed by the clip's identity and the two things it
-/// reads from disk (image file name, file URLs). A rename or a re-copy stamps a
-/// new `createdAt`, which is folded into the token so a promoted clip does not
-/// keep the previous line.
+@MainActor
+private enum CheckerboardTileCache {
+    private static let darkTile = makeTile(
+        base: NSColor(white: 0.0667, alpha: 1),
+        alt: NSColor(white: 0.0941, alpha: 1)
+    )
+    private static let lightTile = makeTile(
+        base: NSColor.white,
+        alt: NSColor(white: 0.87, alpha: 1)
+    )
+
+    static func tile(isDark: Bool) -> NSImage {
+        isDark ? darkTile : lightTile
+    }
+
+    private static func makeTile(base: NSColor, alt: NSColor) -> NSImage {
+        let square = 16 // 8 pt @ 2x Retina
+        let side = square * 2
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: side,
+            height: side,
+            bitsPerComponent: 8,
+            bytesPerRow: side * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return NSImage(size: NSSize(width: 16, height: 16))
+        }
+        ctx.setFillColor(base.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        ctx.setFillColor(alt.cgColor)
+        ctx.fill([
+            CGRect(x: 0, y: 0, width: square, height: square),
+            CGRect(x: square, y: square, width: square, height: square),
+        ])
+        guard let cgImage = ctx.makeImage() else {
+            return NSImage(size: NSSize(width: 16, height: 16))
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: 16, height: 16))
+    }
+}
+
+/// Footer text per clip, keyed by the clip's identity and the fields it reads.
+/// A rename or a re-copy stamps a new `createdAt`, which is folded into the
+/// token so a promoted clip does not keep the previous line.
 @MainActor
 enum ClipCardMetaCache {
     private struct Entry {
@@ -641,7 +671,8 @@ enum ClipCardMetaCache {
     private static let limit = 1_024
 
     static func value(for item: ClipItem, compute: () -> String) -> String {
-        let token = "\(item.contentHash)|\(item.createdAt.timeIntervalSinceReferenceDate)|\(item.imageFileName ?? "")|\(item.customTitle ?? "")"
+        let lang = Localization.shared.resolvedCode
+        let token = "\(lang)|\(item.contentHash)|\(item.createdAt.timeIntervalSinceReferenceDate)|\(item.imageFileName ?? "")|\(item.customTitle ?? "")|\(item.charCount)"
         if let entry = storage[item.id], entry.token == token { return entry.text }
         if storage.count >= limit { storage.removeAll(keepingCapacity: true) }
         let text = compute()
@@ -651,14 +682,43 @@ enum ClipCardMetaCache {
 }
 
 /// Reads an image clip's pixel dimensions from the file's metadata instead of
-/// decoding it, and remembers them: the card footer asks on every render.
+/// decoding it, and remembers them in an in-memory cache. Card bodies only
+/// read `cached(for:)` so they never stall the main thread on disk I/O.
 @MainActor
 enum ImagePixelSize {
-    /// Guarded by the lock rather than the main actor: the read runs on a
-    /// background queue, but the dictionary is still shared with the caller.
+    /// Guarded by the lock rather than the main actor: reads and writes happen
+    /// on background decode queues as well as main-actor cache probes.
     nonisolated(unsafe) private static var cache: [String: CGSize?] = [:]
     nonisolated private static let cacheLimit = 512
     nonisolated private static let lock = NSLock()
+
+    static func cached(for item: ClipItem) -> CGSize? {
+        guard item.imageFileName != nil,
+              let url = ClipboardStore.shared.imageURL(for: item) else { return nil }
+        return cached(for: url)
+    }
+
+    nonisolated static func cached(for url: URL) -> CGSize? {
+        lock.lock()
+        let entry = cache[url.path]
+        lock.unlock()
+        return entry ?? nil
+    }
+
+    nonisolated static func store(_ size: CGSize?, for url: URL) {
+        let key = url.path
+        lock.lock()
+        if cache.count >= cacheLimit { cache.removeAll(keepingCapacity: true) }
+        cache.updateValue(size, forKey: key)
+        lock.unlock()
+    }
+
+    nonisolated static func read(from source: CGImageSource) -> CGSize? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        return CGSize(width: width, height: height)
+    }
 
     static func of(_ item: ClipItem) -> CGSize? {
         guard item.imageFileName != nil,
@@ -675,18 +735,12 @@ enum ImagePixelSize {
         if let cached = cache[name] { lock.unlock(); return cached }
         lock.unlock()
         let size = read(url)
-        lock.lock()
-        if cache.count >= cacheLimit { cache.removeAll(keepingCapacity: true) }
-        cache.updateValue(size, forKey: name)
-        lock.unlock()
+        store(size, for: url)
         return size
     }
 
     nonisolated private static func read(_ url: URL) -> CGSize? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
-        return CGSize(width: width, height: height)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return read(from: source)
     }
 }

@@ -413,21 +413,59 @@ private final class TextClipEditorController: NSObject, NSTextViewDelegate, NSWi
     }
 
     private func updateStats() {
-        let text = textView.string
-        let characters = text.count
-        let words = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
-        let lines = text.isEmpty ? 0 : text.components(separatedBy: .newlines).count
-        let characterStat = LCount(characters, one: "%ld character", many: "%ld characters")
-        let wordStat = LCount(words, one: "%ld word", many: "%ld words")
-        let lineStat = LCount(lines, one: "%ld line", many: "%ld lines")
+        let stats = ClipEditorStats.compute(textView.string)
+        let characterStat = LCount(stats.characters, one: "%ld character", many: "%ld characters")
+        let wordStat = LCount(stats.words, one: "%ld word", many: "%ld words")
+        let lineStat = LCount(stats.lines, one: "%ld line", many: "%ld lines")
         statsLabel.stringValue = [characterStat, wordStat, lineStat].joined(separator: "  ·  ")
-        saveButton.isEnabled = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        saveButton.isEnabled = stats.hasNonWhitespace
     }
 
     private func finish(with value: ClipEditor.Edit?) {
         result = value
         panel.orderOut(nil)
         NSApp.stopModal()
+    }
+}
+
+/// Single-pass, zero-allocation text statistics for the Clip Editor so typing
+/// in large clips never allocates word and line arrays on every keystroke.
+struct ClipEditorStats: Equatable {
+    let characters: Int
+    let words: Int
+    let lines: Int
+    let hasNonWhitespace: Bool
+
+    static func compute(_ text: String) -> ClipEditorStats {
+        guard !text.isEmpty else {
+            return ClipEditorStats(characters: 0, words: 0, lines: 0, hasNonWhitespace: false)
+        }
+        var characters = 0
+        var words = 0
+        var lines = 1
+        var inWord = false
+        var hasNonWhitespace = false
+        for ch in text {
+            characters += 1
+            if ch.isNewline {
+                lines += 1
+                inWord = false
+            } else if ch.isWhitespace {
+                inWord = false
+            } else {
+                hasNonWhitespace = true
+                if !inWord {
+                    words += 1
+                    inWord = true
+                }
+            }
+        }
+        return ClipEditorStats(
+            characters: characters,
+            words: words,
+            lines: lines,
+            hasNonWhitespace: hasNonWhitespace
+        )
     }
 }
 

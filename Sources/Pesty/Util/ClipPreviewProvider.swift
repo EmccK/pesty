@@ -3,9 +3,10 @@ import ImageIO
 import QuickLookThumbnailing
 import UniformTypeIdentifiers
 
-/// Cards are a few hundred points wide, so a full-size screenshot would only
-/// cost memory; previews are decoded no larger than this on their longest side.
-private let maxPreviewPixels = 1024
+/// Cards are at most `Theme.cardMaxSide` (320 pt) square, so 640 px matches
+/// 2x Retina 1:1 even at maximum bar height while cutting decode time and cache
+/// memory by ~60% compared to 1024 px.
+private let maxPreviewPixels = 640
 
 /// What a card would otherwise read from disk on every render: the picture for
 /// image clips and image files, and the Finder icon for other file clips.
@@ -31,6 +32,14 @@ enum ClipPreviewProvider {
         return cache
     }()
 
+    /// Deduplicates concurrent decode requests for the same key so `warm` and
+    /// `ClipCardView.loadPreview` never decode the same image twice at once.
+    private static var inFlightImages: [NSString: Task<NSImage?, Never>] = [:]
+
+    /// Serializes warm-up decodes so prewarming 16 screenshots cannot saturate
+    /// all CPU cores while the bar slide animation is running.
+    private static let warmQueue = DispatchQueue(label: "pesty.preview.warm", qos: .utility)
+
     /// The one file a `.file` clip points at when that file is an image. Decided
     /// from the path extension so it is safe to ask on every render.
     static func imageFileURL(for item: ClipItem) -> URL? {
@@ -55,17 +64,31 @@ enum ClipPreviewProvider {
     static func image(for item: ClipItem, scale: CGFloat) async -> NSImage? {
         guard let key = imageKey(for: item) else { return nil }
         if let cached = images.object(forKey: key) { return cached }
-        let loaded: NSImage?
-        if item.type == .image, let url = ClipboardStore.shared.imageURL(for: item) {
-            loaded = await downsampled(url)
-        } else if let url = imageFileURL(for: item) {
-            loaded = await thumbnail(for: url, scale: scale)
-        } else {
-            loaded = nil
+        if let existing = inFlightImages[key] {
+            return await existing.value
         }
-        guard let loaded else { return nil }
-        images.setObject(loaded, forKey: key, cost: cost(of: loaded))
-        return loaded
+
+        let isImageClip = item.type == .image
+        let imageURL = isImageClip ? ClipboardStore.shared.imageURL(for: item) : nil
+        let fileURL = isImageClip ? nil : imageFileURL(for: item)
+
+        let task = Task<NSImage?, Never> {
+            let loaded: NSImage?
+            if let url = imageURL {
+                loaded = await downsampled(url)
+            } else if let url = fileURL {
+                loaded = await thumbnail(for: url, scale: scale)
+            } else {
+                loaded = nil
+            }
+            if let loaded {
+                images.setObject(loaded, forKey: key, cost: cost(of: loaded))
+            }
+            inFlightImages.removeValue(forKey: key)
+            return loaded
+        }
+        inFlightImages[key] = task
+        return await task.value
     }
 
     static func cachedIcon(for item: ClipItem) -> NSImage? {
@@ -83,7 +106,15 @@ enum ClipPreviewProvider {
         let path = url.path
         let status = await Task.detached(priority: .userInitiated) { Self.fileStatus(path) }.value
         guard status == .present else {
-            let icon = NSWorkspace.shared.icon(for: UTType(filenameExtension: url.pathExtension) ?? .data)
+            let ext = url.pathExtension.lowercased()
+            let typeKey = "uttype:\(ext)" as NSString
+            let icon: NSImage
+            if let cached = icons.object(forKey: typeKey) {
+                icon = cached
+            } else {
+                icon = NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data)
+                icons.setObject(icon, forKey: typeKey)
+            }
             return FileInfo(icon: icon, isMissing: status == .missing && !ClipboardStore.isSandboxed)
         }
         let key = path as NSString
@@ -99,31 +130,47 @@ enum ClipPreviewProvider {
     }
 
     /// Decodes the first screen of images off the main thread before the bar
-    /// is on screen, so card bodies only hit the cache.
+    /// is on screen, storing each preview as soon as it finishes and sharing
+    /// in-flight tasks with visible cards to avoid duplicate decodes.
     static func warm(_ items: [ClipItem]) {
-        let jobs: [(ClipItem, URL)] = items.compactMap { item in
-            guard showsImage(item), cachedImage(for: item) == nil else { return nil }
+        for item in items {
+            guard showsImage(item),
+                  let key = imageKey(for: item),
+                  images.object(forKey: key) == nil,
+                  inFlightImages[key] == nil else { continue }
             let url = item.type == .image
                 ? ClipboardStore.shared.imageURL(for: item)
                 : imageFileURL(for: item)
-            guard let url else { return nil }
-            return (item, url)
-        }
-        guard !jobs.isEmpty else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let decoded = jobs.compactMap { item, url -> (ClipItem, NSImage)? in
-                guard let image = decode(url) else { return nil }
-                return (item, image)
+            guard let url else { continue }
+            let task = Task<NSImage?, Never> {
+                let decoded: NSImage? = await withCheckedContinuation { continuation in
+                    warmQueue.async {
+                        continuation.resume(returning: Self.decode(url))
+                    }
+                }
+                if let decoded {
+                    images.setObject(decoded, forKey: key, cost: cost(of: decoded))
+                }
+                inFlightImages.removeValue(forKey: key)
+                return decoded
             }
-            guard !decoded.isEmpty else { return }
-            DispatchQueue.main.async {
-                for (item, image) in decoded { storePreview(image, for: item) }
-            }
+            inFlightImages[key] = task
         }
     }
 
     nonisolated static func decodeThumbnail(at url: URL) -> NSImage? {
         decode(url)
+    }
+
+    /// Decodes a thumbnail and caches pixel dimensions straight from in-memory
+    /// PNG bytes (e.g. during clipboard capture), avoiding a redundant disk read
+    /// immediately after writing the file.
+    nonisolated static func decodeThumbnail(from data: Data, cacheURL: URL) -> NSImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        if let size = ImagePixelSize.read(from: source) {
+            ImagePixelSize.store(size, for: cacheURL)
+        }
+        return decodeThumbnail(from: source)
     }
 
     /// The cached `FileInfo` for a clip, if a previous appearance resolved it.
@@ -189,6 +236,15 @@ enum ClipPreviewProvider {
 
     nonisolated private static func decode(_ url: URL) -> NSImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        // Record pixel dimensions from the already-open image source so the
+        // card footer never has to reopen the file on the main thread.
+        if let size = ImagePixelSize.read(from: source) {
+            ImagePixelSize.store(size, for: url)
+        }
+        return decodeThumbnail(from: source)
+    }
+
+    nonisolated private static func decodeThumbnail(from source: CGImageSource) -> NSImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,

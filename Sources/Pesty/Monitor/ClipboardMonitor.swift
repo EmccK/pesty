@@ -34,6 +34,9 @@ final class ClipboardMonitor {
         let t = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
+        // Allow macOS timer coalescing so background pasteboard polling does
+        // not force exact-interval CPU wakeups 24/7.
+        t.tolerance = 0.1
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -103,7 +106,8 @@ final class ClipboardMonitor {
             item.refreshDerivedState()
         }
 
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self],
+        if types.contains(.fileURL),
+           let urls = pasteboard.readObjects(forClasses: [NSURL.self],
                                              options: [.urlReadingFileURLsOnly: true]) as? [URL],
            !urls.isEmpty {
             var item = ClipItem(type: .file,
@@ -114,21 +118,21 @@ final class ClipboardMonitor {
         }
 
         if types.contains(.png) || types.contains(.tiff) {
-            let png = pasteboard.data(forType: .png)
-            let tiff = png == nil ? pasteboard.data(forType: .tiff) : nil
+            let png = types.contains(.png) ? pasteboard.data(forType: .png) : nil
+            let tiff = (png == nil && types.contains(.tiff)) ? pasteboard.data(forType: .tiff) : nil
             if png != nil || tiff != nil {
                 return .image(png: png, tiff: tiff, bundleID: bundleID, appName: appName)
             }
         }
 
-        let rtf = pasteboard.data(forType: .rtf)
+        let rtf = types.contains(.rtf) ? pasteboard.data(forType: .rtf) : nil
         // Browsers often provide HTML with no RTF; keep it for the Markdown
         // and Clean Formatting paste conversions without changing how the
         // clip is classified. RTF already serves those conversions, so HTML
         // is stored only when there is none, and only up to a bound that
         // keeps store.json, rewritten on every capture, from growing by the
         // size of every web page copied from.
-        var html = rtf == nil ? pasteboard.data(forType: .html) : nil
+        var html = (rtf == nil && types.contains(.html)) ? pasteboard.data(forType: .html) : nil
         if let data = html, data.count > Self.htmlCaptureLimit { html = nil }
         if let string = pasteboard.string(forType: .string), !string.isEmpty {
             let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -174,7 +178,10 @@ final class ClipboardMonitor {
             item.sourceBundleID = bundleID
             item.sourceAppName = appName
             item.refreshDerivedState()
-            let preview = ClipPreviewProvider.decodeThumbnail(at: images.appendingPathComponent(name))
+            let preview = ClipPreviewProvider.decodeThumbnail(
+                from: data,
+                cacheURL: images.appendingPathComponent(name)
+            )
             return Made(item: item, preview: preview)
         }
     }

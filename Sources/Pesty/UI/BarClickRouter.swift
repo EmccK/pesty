@@ -40,8 +40,10 @@ final class BarClickRouter {
     }
 
     private var slots: [CardSlot] = []
+    private var slotIndexByID: [UUID: Int] = [:]
     private var chromeFrames: [Chrome: CGRect] = [:]
     private let probes = NSHashTable<CardBackdropView>.weakObjects()
+    private var framesDirty = true
 
     /// Records one control's rectangle in window coordinates, the same space
     /// the card slots use.
@@ -57,8 +59,15 @@ final class BarClickRouter {
         chromeFrames.values.contains { $0.contains(point) }
     }
 
+    func markFramesDirty() {
+        framesDirty = true
+    }
+
     func track(_ probe: CardBackdropView) {
-        probes.add(probe)
+        if !probes.contains(probe) {
+            probes.add(probe)
+        }
+        framesDirty = true
     }
 
     /// Drops a card that left the hierarchy. A stale rectangle used to keep
@@ -68,39 +77,51 @@ final class BarClickRouter {
         let id = probe.clipID
         probe.clipID = nil
         probes.remove(probe)
+        framesDirty = true
         guard let id else { return }
         if !probes.allObjects.contains(where: { $0.clipID == id }) {
-            slots.removeAll { $0.id == id }
+            if let idx = slotIndexByID.removeValue(forKey: id) {
+                slots.remove(at: idx)
+                for i in idx..<slots.count {
+                    slotIndexByID[slots[i].id] = i
+                }
+            }
         }
     }
 
-    /// Re-reads every card from AppKit. Scroll moves the views without
-    /// invalidating the SwiftUI geometry that used to be cached here, so a
-    /// click has to sample the views it is about to test.
-    func refreshFrames() {
-        var live = Set<UUID>()
+    /// Re-reads every card from AppKit when geometry has changed since the last
+    /// sample. Scroll moves the views without invalidating SwiftUI geometry, so
+    /// scroll/layout/track events mark `framesDirty`; steady pointer motion over
+    /// a stationary strip reuses the cached slots with zero AppKit conversions.
+    func refreshFrames(force: Bool = false) {
+        guard force || framesDirty else { return }
+        framesDirty = false
+        slots.removeAll(keepingCapacity: true)
+        slotIndexByID.removeAll(keepingCapacity: true)
         for probe in probes.allObjects {
             guard let id = probe.clipID, let frame = probe.currentFrame() else { continue }
             let slot = CardSlot(id: id, globalFrame: frame)
-            if let existing = slots.firstIndex(where: { $0.id == id }) {
+            if let existing = slotIndexByID[id] {
                 slots[existing] = slot
             } else {
+                slotIndexByID[id] = slots.count
                 slots.append(slot)
             }
-            live.insert(id)
         }
-        slots.removeAll { !live.contains($0.id) }
     }
 
     /// The recorded geometry for one card, or nil when the lazy stack has not
     /// realized it (nothing to scroll to, and nothing to compare against).
     func slot(for id: UUID) -> CardSlot? {
         refreshFrames()
-        return slots.first { $0.id == id }
+        guard let idx = slotIndexByID[id], slots.indices.contains(idx) else { return nil }
+        return slots[idx]
     }
 
     func clear() {
         slots.removeAll(keepingCapacity: true)
+        slotIndexByID.removeAll(keepingCapacity: true)
+        framesDirty = true
     }
 
     /// The visible clip under `point`, in top-left window coordinates.
@@ -110,21 +131,35 @@ final class BarClickRouter {
     /// visible. Hits are limited to `visibleIDs`, and an overlap is broken by
     /// the card whose center is nearest the pointer.
     func clipID(atWindowPoint point: CGPoint, visibleIDs: Set<UUID>) -> UUID? {
-        clipID(atWindowPoint: point) { visibleIDs.contains($0) }
+        clipID(atWindowPoint: point, forceRefresh: true) { visibleIDs.contains($0) }
     }
 
     /// The same lookup against the strip as it stands. The pointer asks this
     /// on every move, so visibility is the store's own index rather than a
     /// set rebuilt per call.
-    func clipID(atWindowPoint point: CGPoint) -> UUID? {
+    func clipID(atWindowPoint point: CGPoint, forceRefresh: Bool = false) -> UUID? {
         let store = ClipboardStore.shared
-        return clipID(atWindowPoint: point) { store.visibleIndex(of: $0) != Int.max }
+        return clipID(atWindowPoint: point, forceRefresh: forceRefresh) {
+            store.visibleIndex(of: $0) != Int.max
+        }
     }
 
-    private func clipID(atWindowPoint point: CGPoint, isVisible: (UUID) -> Bool) -> UUID? {
-        refreshFrames()
-        let hits = slots.map { CardHit(id: $0.id, frame: $0.globalFrame) }
-        return CardHitTesting.bestID(at: point, slots: hits, isVisible: isVisible)
+    private func clipID(atWindowPoint point: CGPoint,
+                        forceRefresh: Bool,
+                        isVisible: (UUID) -> Bool) -> UUID? {
+        refreshFrames(force: forceRefresh)
+        // Fast path for steady pointer motion: if the card already hovered still
+        // contains the point and cards do not overlap (the strip lays them out
+        // with fixed spacing), confirm in O(1) without scanning all slots.
+        if !forceRefresh,
+           let hovered = BarHover.shared.clipID,
+           let idx = slotIndexByID[hovered],
+           slots.indices.contains(idx),
+           CardHitTesting.contains(slots[idx].globalFrame, point),
+           isVisible(hovered) {
+            return hovered
+        }
+        return CardHitTesting.bestID(at: point, slots: slots, isVisible: isVisible)
     }
 
     static func log(_ message: String) {
@@ -137,14 +172,14 @@ final class BarClickRouter {
         raw: CGPoint,
         clickCount: Int,
         flags: NSEvent.ModifierFlags,
-        visibleIDs: Set<UUID>,
+        isVisible: (UUID) -> Bool,
         action: String
     ) {
         guard Self.logsClicks else { return }
         let described = slots.map { slot in
             let inside = CardHitTesting.contains(slot.globalFrame, point)
             let distance = Int(CardHitTesting.distance(slot.globalFrame, point).rounded())
-            return "\(slot.id.uuidString) \(Self.rectText(slot.globalFrame)) inside=\(inside) d=\(distance) visible=\(visibleIDs.contains(slot.id))"
+            return "\(slot.id.uuidString) \(Self.rectText(slot.globalFrame)) inside=\(inside) d=\(distance) visible=\(isVisible(slot.id))"
         }.joined(separator: " || ")
         Self.log(
             "point=(\(Self.num(point.x)),\(Self.num(point.y))) raw=(\(Self.num(raw.x)),\(Self.num(raw.y))) count=\(clickCount) flags=\(Self.flagText(flags)) probes=\(probes.allObjects.count) slots=\(slots.count) [\(described)] action=\(action)"
@@ -169,6 +204,14 @@ final class BarClickRouter {
     }
 }
 
+/// One flag per clip so a hover change only invalidates the two cards whose
+/// hover state actually flipped, instead of every realized card in the strip.
+@Observable
+@MainActor
+final class HoverFlag {
+    var isHovered = false
+}
+
 /// The clip under the pointer, for the two things on a card that show it: the
 /// outline and the quick-paste number.
 ///
@@ -177,15 +220,36 @@ final class BarClickRouter {
 /// resting pointer is not the pointer arriving on it, and treating it as that
 /// repainted cards on every frame of a scroll; the panel leaves this alone
 /// while the strip moves and looks again once it stops.
-@Observable
 @MainActor
 final class BarHover {
     static let shared = BarHover()
 
     private(set) var clipID: UUID?
+    private var flags: [UUID: HoverFlag] = [:]
+
+    func flag(for id: UUID) -> HoverFlag {
+        if let existing = flags[id] { return existing }
+        let flag = HoverFlag()
+        flag.isHovered = (clipID == id)
+        flags[id] = flag
+        return flag
+    }
+
+    func removeFlag(for id: UUID) {
+        if clipID != id {
+            flags.removeValue(forKey: id)
+        }
+    }
 
     func set(_ id: UUID?) {
-        if clipID != id { clipID = id }
+        guard clipID != id else { return }
+        if let old = clipID, let oldFlag = flags[old], oldFlag.isHovered {
+            oldFlag.isHovered = false
+        }
+        clipID = id
+        if let new = id, let newFlag = flags[new], !newFlag.isHovered {
+            newFlag.isHovered = true
+        }
     }
 }
 
@@ -200,18 +264,49 @@ enum CardHitTesting {
     }
 
     static func bestID(at point: CGPoint, slots: [CardHit], isVisible: (UUID) -> Bool) -> UUID? {
-        let hits = slots.enumerated().filter { _, slot in
-            contains(slot.frame, point) && isVisible(slot.id)
+        bestID(at: point, count: slots.count, idAt: { slots[$0].id }, frameAt: { slots[$0].frame }, isVisible: isVisible)
+    }
+
+    static func bestID(at point: CGPoint, slots: [BarClickRouter.CardSlot], isVisible: (UUID) -> Bool) -> UUID? {
+        bestID(at: point, count: slots.count, idAt: { slots[$0].id }, frameAt: { slots[$0].globalFrame }, isVisible: isVisible)
+    }
+
+    /// Single-pass, zero-allocation hit resolution using squared distance.
+    private static func bestID(
+        at point: CGPoint,
+        count: Int,
+        idAt: (Int) -> UUID,
+        frameAt: (Int) -> CGRect,
+        isVisible: (UUID) -> Bool
+    ) -> UUID? {
+        var bestID: UUID?
+        var bestDistSq: CGFloat = .infinity
+        var bestArea: CGFloat = .infinity
+        var bestOffset = -1
+
+        for offset in 0..<count {
+            let frame = frameAt(offset)
+            guard contains(frame, point) else { continue }
+            let id = idAt(offset)
+            guard isVisible(id) else { continue }
+            let distSq = distanceSquared(frame, point)
+            let area = frame.width * frame.height
+            let better: Bool
+            if distSq != bestDistSq {
+                better = distSq < bestDistSq
+            } else if area != bestArea {
+                better = area < bestArea
+            } else {
+                better = offset > bestOffset
+            }
+            if better {
+                bestID = id
+                bestDistSq = distSq
+                bestArea = area
+                bestOffset = offset
+            }
         }
-        return hits.min { a, b in
-            let da = distance(a.element.frame, point)
-            let db = distance(b.element.frame, point)
-            if da != db { return da < db }
-            let aa = a.element.frame.width * a.element.frame.height
-            let ab = b.element.frame.width * b.element.frame.height
-            if aa != ab { return aa < ab }
-            return a.offset > b.offset
-        }?.element.id
+        return bestID
     }
 
     /// Includes the max edges. `CGRect.contains` does not, so a click on the
@@ -222,10 +317,14 @@ enum CardHitTesting {
             && point.y >= frame.minY && point.y <= frame.maxY
     }
 
-    static func distance(_ frame: CGRect, _ point: CGPoint) -> CGFloat {
+    static func distanceSquared(_ frame: CGRect, _ point: CGPoint) -> CGFloat {
         let dx = frame.midX - point.x
         let dy = frame.midY - point.y
-        return (dx * dx + dy * dy).squareRoot()
+        return dx * dx + dy * dy
+    }
+
+    static func distance(_ frame: CGRect, _ point: CGPoint) -> CGFloat {
+        distanceSquared(frame, point).squareRoot()
     }
 }
 
@@ -250,10 +349,12 @@ final class CardBackdropView: NSView {
     private let outlineLayer = CALayer()
     private var isSelected = false
     private var isHovered = false
+    private var lastLaidOutBounds: CGRect = .zero
 
     /// The outline is a 1.5 pt line centered 1.5 pt outside the card.
     private static let outlineWidth: CGFloat = 1.5
     private static let outlineReach: CGFloat = 2.25
+    private static let fadeTiming = CAMediaTimingFunction(name: .easeOut)
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -291,6 +392,9 @@ final class CardBackdropView: NSView {
 
     override func layout() {
         super.layout()
+        BarClickRouter.shared.markFramesDirty()
+        guard bounds != lastLaidOutBounds else { return }
+        lastLaidOutBounds = bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let ring = bounds.insetBy(dx: -Theme.selectedCardRing, dy: -Theme.selectedCardRing)
@@ -315,8 +419,10 @@ final class CardBackdropView: NSView {
         isHovered = hovered
         CATransaction.begin()
         CATransaction.setDisableActions(!animated)
-        CATransaction.setAnimationDuration(0.1)
-        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        if animated {
+            CATransaction.setAnimationDuration(0.1)
+            CATransaction.setAnimationTimingFunction(Self.fadeTiming)
+        }
         ringLayer.opacity = selected ? 1 : 0
         shadowLayer.opacity = selected ? 0 : 1
         outlineLayer.opacity = hovered && !selected ? 1 : 0
@@ -345,7 +451,7 @@ struct CardBackdrop: View {
     var body: some View {
         CardBackdropHost(id: id,
                          selected: ClipboardStore.shared.selectionFlag(for: id).isSelected,
-                         hovered: BarHover.shared.clipID == id)
+                         hovered: BarHover.shared.flag(for: id).isHovered)
     }
 }
 
@@ -363,9 +469,12 @@ private struct CardBackdropHost: NSViewRepresentable {
     }
 
     func updateNSView(_ view: CardBackdropView, context: Context) {
-        view.clipID = id
-        view.show(selected: selected, hovered: hovered, animated: true)
-        BarClickRouter.shared.track(view)
+        let sameCard = view.clipID == id
+        if !sameCard {
+            view.clipID = id
+            BarClickRouter.shared.markFramesDirty()
+        }
+        view.show(selected: selected, hovered: hovered, animated: sameCard)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: CardBackdropView, context: Context) -> CGSize? {
@@ -375,6 +484,8 @@ private struct CardBackdropHost: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: CardBackdropView, coordinator: ()) {
+        let oldID = view.clipID
         BarClickRouter.shared.untrack(view)
+        if let oldID { BarHover.shared.removeFlag(for: oldID) }
     }
 }

@@ -6,6 +6,9 @@ final class CopyToastController {
     private let panel: NSPanel
     private let host: NSHostingView<CopyToastView>
     private var dismissWorkItem: DispatchWorkItem?
+    private var epoch = 0
+    private static let showTiming = CAMediaTimingFunction(name: .easeOut)
+    private static let hideTiming = CAMediaTimingFunction(name: .easeIn)
 
     init() {
         host = NSHostingView(rootView: CopyToastView(message: "", symbol: ""))
@@ -29,7 +32,11 @@ final class CopyToastController {
               symbol: String = "checkmark.circle.fill",
               linger: TimeInterval = 1.25) {
         dismissWorkItem?.cancel()
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+        epoch &+= 1
+        let token = epoch
+
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
         guard let screen else { return }
@@ -40,25 +47,33 @@ final class CopyToastController {
         if size.width > 0, size.height > 0 { panel.setContentSize(size) }
         let frame = screen.visibleFrame
         panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.minY + 34))
-        panel.alphaValue = 0
+        if !panel.isVisible {
+            panel.alphaValue = 0
+        }
         panel.orderFrontRegardless()
 
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.16
+            context.duration = 0.14
+            context.timingFunction = Self.showTiming
             panel.animator().alphaValue = 1
         }
 
-        let dismiss = DispatchWorkItem { [weak self] in self?.dismiss() }
+        let dismiss = DispatchWorkItem { [weak self] in self?.dismiss(token: token) }
         dismissWorkItem = dismiss
         DispatchQueue.main.asyncAfter(deadline: .now() + linger, execute: dismiss)
     }
 
-    private func dismiss() {
+    private func dismiss(token: Int) {
+        guard epoch == token else { return }
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.18
+            context.duration = 0.16
+            context.timingFunction = Self.hideTiming
             panel.animator().alphaValue = 0
-        }, completionHandler: { [weak panel] in
-            panel?.orderOut(nil)
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.epoch == token else { return }
+                self.panel.orderOut(nil)
+            }
         })
     }
 }

@@ -2,60 +2,25 @@ import SwiftUI
 
 struct BarView: View {
     let searchBridge: BarSearchFieldBridge
-    @Bindable private var store = ClipboardStore.shared
-    @Bindable private var settings = Settings.shared
-
-    /// Strip geometry, published once per size change. The "is this card on
-    /// screen" test needs both, and reading them out of the live layout from a
-    /// click handler would trade one layout pass for another.
-    @State private var stripVisibleWidth: CGFloat?
-    @State private var cardSide: CGFloat = Theme.cardMinSide
-    /// The strip's scroll view, captured by `StripScrollViewProbe`. Weak is not
-    /// enough — SwiftUI rebuilds the hierarchy freely — but holding it strongly
-    /// would keep the view alive past the bar's teardown, so the probe hands it
-    /// over and clears the reference when it leaves the hierarchy.
-    @State private var stripScrollView: NSScrollView?
-
-    private var searchIsActive: Bool {
-        store.barInputMode == .search || !store.searchText.isEmpty
-    }
-
-    private var searchTextBinding: Binding<String> {
-        Binding(
-            get: { store.searchText },
-            set: { AppController.shared.updateBarSearchText($0) }
-        )
-    }
 
     var body: some View {
-        panelLayers
-            .ignoresSafeArea()
-    }
-
-    private var panelLayers: some View {
         ZStack {
             panelBackground
         }
         .overlay(alignment: .top) {
             VStack(spacing: 0) {
-                topBar
-                strip
+                BarTopBar(searchBridge: searchBridge)
+                BarStripView()
             }
         }
         .overlay(alignment: .top) {
-            // Paste has no grabber: its whole top edge drags. The edge is
-            // always live, and Settings only decides whether the pill shows.
-            BarResizeHandle(
-                accessibilityValue: CGFloat(settings.barHeight),
-                showsGrip: settings.showBarResizeHandle,
-                onBegin: AppController.shared.beginBarResize,
-                onChange: AppController.shared.updateBarResize,
-                onEnd: AppController.shared.endBarResize,
-                onCancel: AppController.shared.cancelBarResize,
-                onAccessibilityAdjustment: AppController.shared.adjustBarHeight)
+            BarResizeHandleOverlay()
         }
-        .clipShape(RoundedCorners(radius: Theme.cornerRadius,
-                                  corners: [.topLeft, .topRight, .bottomLeft, .bottomRight]))
+        // Hardware-accelerated continuous squircle clipping instead of a custom
+        // Path Shape mask, avoiding a full-panel offscreen render pass on every
+        // scroll and animation frame.
+        .clipShape(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous))
+        .ignoresSafeArea()
     }
 
     @ViewBuilder
@@ -69,8 +34,46 @@ struct BarView: View {
             Theme.panelTint
         }
     }
+}
 
-    private var topBar: some View {
+/// Isolated so `barHeight` and `showBarResizeHandle` changes never re-evaluate
+/// the top bar or the card strip.
+private struct BarResizeHandleOverlay: View {
+    private var settings: Settings { Settings.shared }
+
+    var body: some View {
+        // Paste has no grabber: its whole top edge drags. The edge is
+        // always live, and Settings only decides whether the pill shows.
+        BarResizeHandle(
+            accessibilityValue: CGFloat(settings.barHeight),
+            showsGrip: settings.showBarResizeHandle,
+            onBegin: AppController.shared.beginBarResize,
+            onChange: AppController.shared.updateBarResize,
+            onEnd: AppController.shared.endBarResize,
+            onCancel: AppController.shared.cancelBarResize,
+            onAccessibilityAdjustment: AppController.shared.adjustBarHeight)
+    }
+}
+
+/// Isolated from the card strip so search expansion, multi-selection count,
+/// undo availability, and sync status never trigger a strip diff.
+private struct BarTopBar: View {
+    let searchBridge: BarSearchFieldBridge
+    private var store: ClipboardStore { ClipboardStore.shared }
+    private var settings: Settings { Settings.shared }
+
+    private var searchIsActive: Bool {
+        store.barInputMode == .search || !store.searchText.isEmpty
+    }
+
+    private var searchTextBinding: Binding<String> {
+        Binding(
+            get: { store.searchText },
+            set: { AppController.shared.updateBarSearchText($0) }
+        )
+    }
+
+    var body: some View {
         // Paste's own row: the search control and the sources travel together
         // as one cluster in the middle of the bar, the transient actions sit to
         // its left, and the overflow menu holds the trailing edge. Equal spacers
@@ -92,13 +95,15 @@ struct BarView: View {
                 }
             }
 
-            searchField
-                // The window-level click handler needs to know where this
-                // control is, so a click on the panel's dead space can be told
-                // apart from a click that belongs to the field.
-                .background(ChromeFrameReporter(region: .search))
-            PinboardTabs(collapsed: searchIsActive)
-                .background(ChromeFrameReporter(region: .tabs))
+            HStack(spacing: 6) {
+                searchField
+                    // The window-level click handler needs to know where this
+                    // control is, so a click on the panel's dead space can be told
+                    // apart from a click that belongs to the field.
+                    .background(ChromeFrameReporter(region: .search))
+                PinboardTabs(collapsed: searchIsActive)
+                    .background(ChromeFrameReporter(region: .tabs))
+            }
 
             Spacer(minLength: 8)
 
@@ -111,6 +116,7 @@ struct BarView: View {
         }
         .padding(.horizontal, 18)
         .frame(height: Theme.topBarHeight)
+        .animation(.easeOut(duration: 0.18), value: searchIsActive)
     }
 
     private var syncButton: some View {
@@ -205,42 +211,39 @@ struct BarView: View {
             .allowsHitTesting(searchIsActive)
             .accessibilityHidden(!searchIsActive)
 
-            if searchIsActive {
-                Button {
-                    AppController.shared.clearBarSearch()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.chromeTextTertiary)
-                        .frame(width: trailingWidth, height: trailingWidth)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(L("Clear search"))
-                .accessibilityLabel(L("Clear search"))
-                .padding(.trailing, sideInset)
-                .frame(width: width, alignment: .trailing)
+            Button {
+                AppController.shared.clearBarSearch()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.chromeTextTertiary)
+                    .frame(width: trailingWidth, height: trailingWidth)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help(L("Clear search"))
+            .accessibilityLabel(L("Clear search"))
+            .padding(.trailing, sideInset)
+            .frame(width: width, alignment: .trailing)
+            .opacity(searchIsActive ? 1 : 0)
+            .allowsHitTesting(searchIsActive)
+            .accessibilityHidden(!searchIsActive)
         }
         .frame(width: width, height: 28, alignment: .leading)
         // Paste's expanded field is a capsule in the same gray the tab
         // selection uses; collapsed, the control is just the glyph.
         .background(searchIsActive ? Theme.pillBG : Color.clear, in: Capsule())
         // ...outlined while it holds the keyboard, the way a focused field is
-        // everywhere else. The outline hugs the capsule instead of using
-        // AppKit's focus ring, which would draw a second rectangle around the
-        // inner text field and leave the glyph outside it.
+        // everywhere else. Kept mounted with animated opacity so the focus ring
+        // fades cleanly in lockstep with the expansion instead of popping.
         .overlay {
-            if searchIsActive {
-                Capsule().strokeBorder(Theme.searchFocusRing, lineWidth: 3)
-            }
+            Capsule()
+                .strokeBorder(Theme.searchFocusRing, lineWidth: 3)
+                .opacity(searchIsActive ? 1 : 0)
         }
         // An active query keeps its width over the tab strip's ScrollView,
         // which is infinitely flexible and would otherwise squeeze the field.
         .layoutPriority(searchIsActive ? 2 : 0)
-        // Scoped to this row. The same `.animation(value:)` on the top bar would
-        // turn every geometry change in the subtree into an animated one.
-        .animation(.easeOut(duration: 0.18), value: searchIsActive)
     }
 
     private var bulkDeleteButton: some View {
@@ -300,35 +303,59 @@ struct BarView: View {
         .frame(width: 34)
         .fixedSize()
     }
+}
 
-    /// Identifies the padded scroll content, so a presentation reset can land
-    /// on the strip's natural resting offset - anchoring the first card's
-    /// leading edge instead would scroll the horizontal inset out of view.
+/// The horizontal card strip, isolated from chrome state so search expansion,
+/// multi-selection, undo badges, and presentation resets never re-diff cards.
+private struct BarStripView: View {
+    private var store: ClipboardStore { ClipboardStore.shared }
+    private var settings: Settings { Settings.shared }
+
+    /// The strip's scroll view, captured by `StripScrollViewProbe`.
+    @State private var stripScrollView: NSScrollView?
+
+    /// Identifies the padded scroll content for fallback scroll-to-start when
+    /// the AppKit `NSScrollView` has not resolved yet.
     private static let stripStartID = "stripStart"
 
-    private var strip: some View {
+    var body: some View {
         GeometryReader { geometry in
-            let side = Self.cardSide(forStripHeight: geometry.size.height)
-            let _ = publishStripGeometry(width: geometry.size.width, side: side)
+            let side = BarView.cardSide(forStripHeight: geometry.size.height)
             // Square cards of `side` need `side + paddings` of strip height.
             // The scroll view used to size itself to the taller of that and
             // the row's measured intrinsic width-driven height; here the
             // height is stated once and never re-measured.
             let rowHeight = side + Theme.stripTopPadding + Theme.stripBottomPadding
+            let items = store.visibleItems
+            let isHistory = (store.source == .history)
+            let activeBoardColorHex: String? = {
+                if case .pinboard(let id) = store.source {
+                    return store.pinboardColorHex(for: id)
+                }
+                return nil
+            }()
+
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: Theme.cardSpacing) {
-                        // Cards read a per-id selection flag, not `selectedID`,
-                        // so an arrow key does not rebuild this row.
-                        ForEach(store.visibleItems, id: \.id) { item in
-                            ClipCardView(item: item, side: side)
+                        // Cards are pure value-driven views; selection and hover
+                        // live on per-id flags in `CardBackdrop` and `QuickPasteHint`.
+                        ForEach(items, id: \.id) { item in
+                            let pos = store.visibleIndex(of: item.id)
+                            let quickPasteNumber = pos < 9 ? "\(pos + 1)" : nil
+                            let boardHex = activeBoardColorHex ?? item.list.flatMap { store.pinboardColorHex(for: $0) }
+                            ClipCardView(item: item,
+                                         side: side,
+                                         isHistory: isHistory,
+                                         boardColorHex: boardHex,
+                                         quickPasteNumber: quickPasteNumber)
                                 .id(item.id)
                                 // Shadow, selection ring and hover outline,
                                 // and the rectangle the click router reads at
                                 // mouse-down.
                                 .background { CardBackdrop(id: item.id) }
                                 .transition(.asymmetric(
-                                    insertion: .scale(scale: 0.92).combined(with: .opacity),
+                                    insertion: .scale(scale: 0.94).combined(with: .opacity),
                                     removal: .opacity))
                         }
                     }
@@ -338,131 +365,137 @@ struct BarView: View {
                     // Paste hangs its cards from the top bar; without this the
                     // scroll view centers a shorter-than-viewport strip.
                     .frame(height: rowHeight, alignment: .top)
-                    // Keyed on the ids, not the count: an insertion at the
-                    // head and a trim at the tail leave the count unchanged,
-                    // and the strip still needs its layout transition. Keying
-                    // on the array also stops an unchanged strip from being
-                    // re-animated when only selection moved.
-                    .animation(.spring(response: 0.34, dampingFraction: 0.8),
-                               value: store.visibleIDs)
+                    // Keyed on an O(1) mutation token that only increments for
+                    // in-place edits while the bar is visible (delete, undo,
+                    // live capture) — avoiding O(N) UUID array comparisons and
+                    // overlapping springs during search typing, tab switches, or
+                    // off-screen resets.
+                    .animation(.spring(response: 0.26, dampingFraction: 0.86),
+                               value: store.stripAnimationToken)
                     .id(Self.stripStartID)
                 }
-                // The scroll view itself, so the probe can find it and the
-                // click path can read the live clip view offset.
+                // The scroll view itself, so the probe can find it and wheel /
+                // keyboard scrolling can drive `NSClipView` directly.
                 .background(StripScrollViewProbe { scrollView in
                     stripScrollView = scrollView
-                })
-                .onChange(of: store.barPresentationToken) { _, _ in
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        proxy.scrollTo(Self.stripStartID, anchor: .leading)
+                    if let scrollView, let root = scrollView.window?.contentView as? BarRootView {
+                        root.cachedStripScrollView = scrollView
                     }
-                }
+                })
                 .background {
-                    SelectionFollower(
+                    StripScrollController(
+                        onResetStart: {
+                            scrollToStart(proxy: proxy)
+                        },
                         onSelected: { old, new in
-                            selectionDidMove(from: old, to: new, proxy: proxy)
+                            selectionDidMove(from: old, to: new, cardSide: side, proxy: proxy)
                         },
                         onPositionPolicy: { id in
-                            scrollTo(id, proxy: proxy, animated: true)
+                            scrollTo(id, cardSide: side, proxy: proxy, animated: true)
                         }
                     )
                 }
-                .overlay { if store.visibleItems.isEmpty { emptyState } }
+                .overlay { BarEmptyStateView() }
             }
         }
         .frame(maxHeight: .infinity)
     }
 
-    /// Publishes strip geometry only when it actually changes, so a resize
-    /// drag does not write `@State` on every frame.
-    private func publishStripGeometry(width: CGFloat, side: CGFloat) {
-        let roundedWidth = width.rounded()
-        let roundedSide = side.rounded()
-        if stripVisibleWidth != roundedWidth {
-            stripVisibleWidth = roundedWidth
+    private func scrollToStart(proxy: ScrollViewProxy) {
+        if let scrollView = stripScrollView {
+            let clip = scrollView.contentView
+            let targetOrigin = NSPoint(x: 0, y: clip.bounds.origin.y)
+            snapScroll(scrollView, clip: clip, to: targetOrigin)
+            return
         }
-        if cardSide != roundedSide {
-            cardSide = roundedSide
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo(Self.stripStartID, anchor: .leading)
         }
     }
 
-    /// Paste's cards are square and sized from the room the strip has: the bar
-    /// can be dragged taller and the cards grow with it.
-    static func cardSide(forStripHeight height: CGFloat) -> CGFloat {
-        let available = height - Theme.stripTopPadding - Theme.stripBottomPadding
-        guard available.isFinite, available > 0 else { return Theme.cardMinSide }
-        return min(Theme.cardMaxSide, max(Theme.cardMinSide, available))
+    /// Cancels any in-flight `NSClipView` bounds animation and lands immediately
+    /// on `origin`, so held arrow keys and presentation resets never fight a
+    /// lingering Core Animation tween.
+    private func snapScroll(_ scrollView: NSScrollView, clip: NSClipView, to origin: NSPoint) {
+        let hasRunningBoundsAnimation = clip.layer?.animationKeys()?.isEmpty == false
+        guard hasRunningBoundsAnimation || clip.bounds.origin != origin else { return }
+        if hasRunningBoundsAnimation {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                ctx.allowsImplicitAnimation = false
+                clip.animator().setBoundsOrigin(origin)
+            }
+        }
+        clip.scroll(to: origin)
+        scrollView.reflectScrolledClipView(clip)
+        BarClickRouter.shared.markFramesDirty()
     }
 
     /// Decides whether a selection change moves the strip, and how.
     ///
-    /// Two questions are answered separately:
-    ///
-    /// 1. *Should the strip move at all?* In `keepVisible` it only moves for a
-    ///    clip that is not already on screen — clicking through the visible row
-    ///    leaves the strip perfectly still under the pointer. In the centering
-    ///    modes every selection re-parks the strip, which is what made a click
-    ///    on a side card slide the whole row.
-    /// 2. *How far?* A selection that moved by one step (an arrow key, or a
-    ///    click on the neighbouring card) should nudge the strip, not cause it
-    ///    to sprint across the row. Both modes therefore ask for the smallest
-    ///    scroll that satisfies the anchor instead of a full re-centre.
-    private func selectionDidMove(from old: UUID?, to new: UUID, proxy: ScrollViewProxy) {
-        guard settings.selectedClipPosition.centersOnEverySelection else {
-            // "Don't scroll": the card is already on screen in the overwhelming
-            // majority of clicks, and a no-op scroll is still a layout pass.
-            guard !isOnScreen(new) else { return }
-            scrollTo(new, proxy: proxy, animated: true)
+    /// Both `keepVisible` and centering modes suppress scroll animations during
+    /// held arrow-key repeats (`isFastSelectionRun`), preventing queued tween
+    /// backlogs that make keyboard navigation drag behind the selection.
+    private func selectionDidMove(from old: UUID?, to new: UUID, cardSide: CGFloat, proxy: ScrollViewProxy) {
+        _ = old
+        scrollTo(new, cardSide: cardSide, proxy: proxy, animated: !store.isFastSelectionRun)
+    }
+
+    private func scrollTo(_ id: UUID, cardSide: CGFloat, proxy: ScrollViewProxy, animated: Bool) {
+        let shouldAnimate = animated
+            && settings.animatesStripScroll
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        if let scrollView = stripScrollView,
+           scrollView.userInterfaceLayoutDirection == .leftToRight,
+           let document = scrollView.documentView,
+           document.frame.width > 0 {
+            let index = store.visibleIndex(of: id)
+            let count = store.visibleItems.count
+            if index < count {
+                let clip = scrollView.contentView
+                let viewportWidth = clip.bounds.width
+                let documentWidth = max(
+                    document.frame.width,
+                    StripScrollGeometry.contentWidth(itemCount: count, cardSide: cardSide)
+                )
+                guard let targetX = StripScrollGeometry.targetOriginX(
+                    forIndex: index,
+                    cardSide: cardSide,
+                    currentOriginX: clip.bounds.origin.x,
+                    viewportWidth: viewportWidth,
+                    documentWidth: documentWidth,
+                    position: settings.selectedClipPosition
+                ) else { return }
+
+                let targetOrigin = NSPoint(x: targetX, y: clip.bounds.origin.y)
+                if shouldAnimate {
+                    NSAnimationContext.runAnimationGroup({ ctx in
+                        ctx.duration = settings.stripScrollDuration
+                        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        clip.animator().setBoundsOrigin(targetOrigin)
+                    }, completionHandler: { [weak scrollView, weak clip] in
+                        MainActor.assumeIsolated {
+                            guard let scrollView, let clip else { return }
+                            scrollView.reflectScrolledClipView(clip)
+                            BarClickRouter.shared.markFramesDirty()
+                        }
+                    })
+                } else {
+                    snapScroll(scrollView, clip: clip, to: targetOrigin)
+                }
+                return
+            }
+        }
+
+        // Fallback before `StripScrollViewProbe` resolves or for RTL layouts.
+        if !settings.selectedClipPosition.centersOnEverySelection, isOnScreenFallback(id) {
             return
         }
-        _ = old
-        scrollTo(new, proxy: proxy, animated: !store.isFastSelectionRun)
-    }
-
-    /// True when the card sits wholly inside the strip's visible window.
-    ///
-    /// Both sides come from the same place: the router records each realized
-    /// card's rectangle in window coordinates, and the clip view reports the
-    /// window rectangle it is showing. The strip used to recompute a card's
-    /// position from its index and compare it against a scroll offset, which
-    /// made two independent derivations of "where is this card" that could —
-    /// and did — disagree.
-    ///
-    /// A card peeking in from either edge is *not* on screen: it still needs
-    /// the scroll that brings it fully into view, or the selection stays cut
-    /// off. When the router has no rectangle for the id the answer is false,
-    /// which sends the caller down the ordinary scroll path rather than
-    /// guessing.
-    private func isOnScreen(_ id: UUID) -> Bool {
-        guard let slot = BarClickRouter.shared.slot(for: id),
-              let scrollView = stripScrollView,
-              let window = scrollView.contentView.window else { return false }
-        // The clip view's own frame is the visible window, in the same
-        // coordinate space the router recorded the card in.
-        let clip = scrollView.contentView
-        let visible = clip.convert(clip.bounds, to: nil)
-        let windowRect = CGRect(x: visible.minX,
-                                y: window.frame.height - visible.maxY,
-                                width: visible.width,
-                                height: visible.height)
-        // A card flush against either edge is on screen. Comparing raw floats
-        // made a card whose sub-pixel alignment put its edge 0.4 pt outside the
-        // clip bounds read as off screen, costing every such click a scroll.
-        let tolerance: CGFloat = 1
-        return slot.globalFrame.minX >= windowRect.minX - tolerance
-            && slot.globalFrame.maxX <= windowRect.maxX + tolerance
-    }
-
-    private func scrollTo(_ id: UUID, proxy: ScrollViewProxy, animated: Bool) {
         let anchor: UnitPoint = settings.selectedClipPosition == .rightEdge ? .trailing : .center
-        // Snapping is the right answer far more often than animating is: an
-        // arrow key repeats faster than a tween completes, so an animated strip
-        // queues a backlog of overlapping scrolls and visibly lags the
-        // selection. Animation is therefore opt-in and short — it is the strip
-        // re-parking itself, not a transition worth watching.
-        if animated && settings.animatesStripScroll {
+        if shouldAnimate {
             withAnimation(.easeOut(duration: settings.stripScrollDuration)) {
                 proxy.scrollTo(id, anchor: anchor)
             }
@@ -475,22 +508,124 @@ struct BarView: View {
         }
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: store.searchText.isEmpty ? "doc.on.clipboard" : "magnifyingglass")
-                .font(.system(size: 34, weight: .light))
-                .foregroundStyle(Theme.chromeTextTertiary)
-            Text(store.searchText.isEmpty
-                 ? L("Nothing copied yet")
-                 : L("No matches for “%@”", store.searchText))
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.chromeTextSecondary)
+    private func isOnScreenFallback(_ id: UUID) -> Bool {
+        guard let slot = BarClickRouter.shared.slot(for: id),
+              let scrollView = stripScrollView,
+              let window = scrollView.contentView.window else { return false }
+        let clip = scrollView.contentView
+        let visible = clip.convert(clip.bounds, to: nil)
+        let windowRect = CGRect(x: visible.minX,
+                                y: window.frame.height - visible.maxY,
+                                width: visible.width,
+                                height: visible.height)
+        let tolerance: CGFloat = 1
+        return slot.globalFrame.minX >= windowRect.minX - tolerance
+            && slot.globalFrame.maxX <= windowRect.maxX + tolerance
+    }
+}
+
+extension BarView {
+    /// Paste's cards are square and sized from the room the strip has: the bar
+    /// can be dragged taller and the cards grow with it.
+    static func cardSide(forStripHeight height: CGFloat) -> CGFloat {
+        let available = height - Theme.stripTopPadding - Theme.stripBottomPadding
+        guard available.isFinite, available > 0 else { return Theme.cardMinSide }
+        return min(Theme.cardMaxSide, max(Theme.cardMinSide, available))
+    }
+}
+
+/// Pure horizontal scroll-offset calculations for the uniform-width card strip.
+/// Computing scroll targets directly in document coordinates avoids hitting
+/// AppKit's view-conversion machinery on every arrow key and lets `keepVisible`
+/// nudge by a single card instead of re-centering the whole strip.
+enum StripScrollGeometry {
+    static func contentWidth(
+        itemCount: Int,
+        cardSide: CGFloat,
+        spacing: CGFloat = Theme.cardSpacing,
+        horizontalPadding: CGFloat = Theme.cardStripHorizontalPadding
+    ) -> CGFloat {
+        guard itemCount > 0 else { return 0 }
+        return horizontalPadding * 2
+            + CGFloat(itemCount) * cardSide
+            + CGFloat(itemCount - 1) * spacing
+    }
+
+    static func cardRange(
+        at index: Int,
+        cardSide: CGFloat,
+        spacing: CGFloat = Theme.cardSpacing,
+        horizontalPadding: CGFloat = Theme.cardStripHorizontalPadding
+    ) -> (minX: CGFloat, maxX: CGFloat) {
+        let minX = horizontalPadding + CGFloat(index) * (cardSide + spacing)
+        return (minX, minX + cardSide)
+    }
+
+    /// Returns the target `NSClipView` x-origin to satisfy `position`, or `nil`
+    /// when the strip does not need to move.
+    static func targetOriginX(
+        forIndex index: Int,
+        cardSide: CGFloat,
+        currentOriginX: CGFloat,
+        viewportWidth: CGFloat,
+        documentWidth: CGFloat,
+        position: SelectedClipPosition,
+        spacing: CGFloat = Theme.cardSpacing,
+        horizontalPadding: CGFloat = Theme.cardStripHorizontalPadding
+    ) -> CGFloat? {
+        guard index >= 0, viewportWidth > 0 else { return nil }
+        let maxOriginX = max(0, documentWidth - viewportWidth)
+        let card = cardRange(at: index, cardSide: cardSide, spacing: spacing, horizontalPadding: horizontalPadding)
+        let tolerance: CGFloat = 1
+
+        let ideal: CGFloat
+        switch position {
+        case .keepVisible:
+            if card.minX >= currentOriginX - tolerance
+                && card.maxX <= currentOriginX + viewportWidth + tolerance {
+                return nil
+            }
+            if card.minX < currentOriginX {
+                ideal = card.minX - horizontalPadding
+            } else {
+                ideal = card.maxX + horizontalPadding - viewportWidth
+            }
+        case .center:
+            ideal = card.minX + cardSide / 2 - viewportWidth / 2
+        case .rightEdge:
+            ideal = card.maxX + horizontalPadding - viewportWidth
+        }
+
+        let clamped = min(max(0, ideal), maxOriginX)
+        return abs(clamped - currentOriginX) > 0.5 ? clamped : nil
+    }
+}
+
+/// Isolated so empty-state text (which reads `searchText`) never subscribes the
+/// strip body to search query changes directly.
+private struct BarEmptyStateView: View {
+    private var store: ClipboardStore { ClipboardStore.shared }
+
+    var body: some View {
+        if store.visibleItems.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: store.searchText.isEmpty ? "doc.on.clipboard" : "magnifyingglass")
+                    .font(.system(size: 34, weight: .light))
+                    .foregroundStyle(Theme.chromeTextTertiary)
+                Text(store.searchText.isEmpty
+                     ? L("Nothing copied yet")
+                     : L("No matches for “%@”", store.searchText))
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.chromeTextSecondary)
+            }
         }
     }
 }
 
-/// Owns `selectedID` so the strip body does not subscribe to it.
-private struct SelectionFollower: View {
+/// Owns `selectedID`, `barPresentationToken`, and `selectedClipPosition` so
+/// the strip body does not subscribe to any of them.
+private struct StripScrollController: View {
+    let onResetStart: () -> Void
     let onSelected: (_ old: UUID?, _ new: UUID) -> Void
     let onPositionPolicy: (UUID) -> Void
     private var store: ClipboardStore { .shared }
@@ -500,6 +635,9 @@ private struct SelectionFollower: View {
         Color.clear
             .frame(width: 0, height: 0)
             .allowsHitTesting(false)
+            .onChange(of: store.barPresentationToken) { _, _ in
+                onResetStart()
+            }
             .onChange(of: store.selectedID) { old, new in
                 guard let new else { return }
                 onSelected(old, new)
@@ -509,42 +647,6 @@ private struct SelectionFollower: View {
                 onPositionPolicy(id)
             }
     }
-}
-
-struct RoundedCorners: Shape {
-    var radius: CGFloat
-    var corners: RectCorner
-
-    func path(in rect: CGRect) -> Path {
-        var p = Path()
-        let tl = corners.contains(.topLeft) ? radius : 0
-        let tr = corners.contains(.topRight) ? radius : 0
-        let bl = corners.contains(.bottomLeft) ? radius : 0
-        let br = corners.contains(.bottomRight) ? radius : 0
-        p.move(to: CGPoint(x: rect.minX + tl, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.maxX - tr, y: rect.minY))
-        p.addArc(center: CGPoint(x: rect.maxX - tr, y: rect.minY + tr), radius: tr,
-                 startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - br))
-        p.addArc(center: CGPoint(x: rect.maxX - br, y: rect.maxY - br), radius: br,
-                 startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
-        p.addLine(to: CGPoint(x: rect.minX + bl, y: rect.maxY))
-        p.addArc(center: CGPoint(x: rect.minX + bl, y: rect.maxY - bl), radius: bl,
-                 startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
-        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + tl))
-        p.addArc(center: CGPoint(x: rect.minX + tl, y: rect.minY + tl), radius: tl,
-                 startAngle: .degrees(180), endAngle: .degrees(270), clockwise: false)
-        p.closeSubpath()
-        return p
-    }
-}
-
-struct RectCorner: OptionSet {
-    let rawValue: Int
-    static let topLeft = RectCorner(rawValue: 1 << 0)
-    static let topRight = RectCorner(rawValue: 1 << 1)
-    static let bottomLeft = RectCorner(rawValue: 1 << 2)
-    static let bottomRight = RectCorner(rawValue: 1 << 3)
 }
 
 // MARK: - AppKit probes
@@ -617,15 +719,6 @@ struct StripScrollViewProbe: NSViewRepresentable {
     final class ProbeView: NSView {
         var onResolve: ((NSScrollView?) -> Void)?
 
-        /// The strip's own horizontal scroller.
-        ///
-        /// `enclosingScrollView` finds nothing because SwiftUI's `ScrollView`
-        /// does not expose its `NSScrollView` to descendants, so the search
-        /// walks the window instead. Taking the *first* scroll view found is
-        /// wrong: the window also hosts narrow vertical scrollers elsewhere
-        /// (a 140 pt one is the settings list), and any of those answers every
-        /// question with nonsense. The strip is the one that is both
-        /// horizontally scrollable and wider than it is tall.
         static func findScrollView(from view: NSView) -> NSScrollView? {
             guard let root = view.window?.contentView else { return nil }
             return findStripScrollView(in: root)
@@ -641,9 +734,6 @@ struct StripScrollViewProbe: NSViewRepresentable {
             // document view still reports a zero-height frame.
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                // SwiftUI's `ScrollView` is not backed by an `NSScrollView`
-                // that a descendant can reach through `enclosingScrollView`, so
-                // the window's hierarchy is walked instead.
                 self.onResolve?(Self.findScrollView(from: self))
             }
         }
