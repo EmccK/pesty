@@ -30,11 +30,20 @@ struct ClipItem: Identifiable, Codable, Equatable {
     /// otherwise the id of the pinboard holding it.
     ///
     /// History and pinboards share one array of clips, the way Paste keeps one
-    /// record per copied thing and points it at the clipboard list or a
-    /// pinboard. Pinning repoints this field instead of copying the clip, so
-    /// "is this pinned?" is readable straight off the clip and the same content
-    /// never exists twice on disk.
+    /// record per copied thing with two independent memberships: `inHistory`
+    /// (Paste's optional `timestamp`) for Clipboard History, and `list` for at
+    /// most one pinboard. Pinning repoints `list` without duplicating the clip,
+    /// and deleting from Clipboard History clears `inHistory` while leaving a
+    /// pinned clip intact on its board.
     var list: UUID?
+
+    /// Whether this clip currently appears in Clipboard History.
+    ///
+    /// Mirrors Paste's optional `ItemEntity.timestamp`: a clip removed from
+    /// Clipboard History while pinned stays in the store as pinboard-only
+    /// (`inHistory == false`, `list != nil`), and re-enters history if copied
+    /// again. Defaults to `true` when decoding stores from earlier versions.
+    var inHistory: Bool = true
 
     /// When the clip was copied. This is the clip's age, which is why history
     /// sorts on it and why a re-copy moves a clip back to the front.
@@ -89,6 +98,7 @@ struct ClipItem: Identifiable, Codable, Equatable {
          sourceAppName: String? = nil,
          customTitle: String? = nil,
          list: UUID? = nil,
+         inHistory: Bool = true,
          createdAt: Date = Date(),
          pinnedAt: Date? = nil) {
         self.id = id
@@ -108,6 +118,7 @@ struct ClipItem: Identifiable, Codable, Equatable {
         self.sourceAppName = sourceAppName
         self.customTitle = customTitle
         self.list = list
+        self.inHistory = inHistory
         self.createdAt = createdAt
         self.pinnedAt = pinnedAt
         refreshDerivedState()
@@ -115,9 +126,9 @@ struct ClipItem: Identifiable, Codable, Equatable {
 
     /// Whether the clip sits on a pinboard.
     ///
-    /// Pinning does not remove a clip from history: Paste keeps the record in
-    /// clipboard history and adds the pin on top, so every clip the store holds
-    /// is a history entry and `list` only names the board it is also on.
+    /// Pinning does not remove a clip from history: Paste keeps one record with
+    /// independent history (`inHistory`) and pinboard (`list`) memberships, so
+    /// a clip can live in history, on a pinboard, or in both at once.
     var isPinned: Bool { list != nil }
 
     var charCount: Int { textCount }
@@ -276,6 +287,7 @@ struct ClipItem: Identifiable, Codable, Equatable {
             && lhs.fileURLs == rhs.fileURLs && lhs.colorHex == rhs.colorHex
             && lhs.sourceBundleID == rhs.sourceBundleID && lhs.sourceAppName == rhs.sourceAppName
             && lhs.customTitle == rhs.customTitle && lhs.list == rhs.list
+            && lhs.inHistory == rhs.inHistory
             && lhs.createdAt == rhs.createdAt && lhs.pinnedAt == rhs.pinnedAt
     }
 
@@ -283,7 +295,7 @@ struct ClipItem: Identifiable, Codable, Equatable {
         case id, type, text, textFileName, textPrefix, textCount, contentHash
         case rtfFileName, htmlFileName, rtfData, htmlData, imageFileName, imageHash
         case fileURLs, colorHex, sourceBundleID, sourceAppName, customTitle
-        case list, createdAt, pinnedAt
+        case list, inHistory, createdAt, pinnedAt
     }
 
     func encode(to encoder: Encoder) throws {
@@ -305,6 +317,7 @@ struct ClipItem: Identifiable, Codable, Equatable {
         try c.encodeIfPresent(sourceAppName, forKey: .sourceAppName)
         try c.encodeIfPresent(customTitle, forKey: .customTitle)
         try c.encodeIfPresent(list, forKey: .list)
+        if !inHistory { try c.encode(false, forKey: .inHistory) }
         try c.encode(createdAt, forKey: .createdAt)
         try c.encodeIfPresent(pinnedAt, forKey: .pinnedAt)
     }
@@ -330,6 +343,7 @@ struct ClipItem: Identifiable, Codable, Equatable {
         sourceAppName = try c.decodeIfPresent(String.self, forKey: .sourceAppName)
         customTitle = try c.decodeIfPresent(String.self, forKey: .customTitle)
         list = try c.decodeIfPresent(UUID.self, forKey: .list)
+        inHistory = try c.decodeIfPresent(Bool.self, forKey: .inHistory) ?? true
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         pinnedAt = try c.decodeIfPresent(Date.self, forKey: .pinnedAt)
         refreshDerivedState()

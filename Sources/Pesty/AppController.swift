@@ -700,33 +700,64 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// `permanently` skips Undo for this one deletion: the user held Option.
     func deleteEffectiveSelection(permanently: Bool = false) {
+        let container = store.source
         let selection = store.effectiveSelectionIDs
         let targets = store.visibleItems.filter { selection.contains($0.id) }
         guard !targets.isEmpty else { return }
         if targets.count == 1 {
-            store.delete(targets[0], permanently: permanently)
+            store.delete(items: targets, from: container, permanently: permanently)
             return
         }
         suppressAutoHide = true
         defer { suppressAutoHide = false }
         NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = L("Delete %ld Clips?", targets.count)
         let noUndo = permanently || Settings.shared.deletePermanently
+        let preservesPinnedInHistory = container == .history && targets.contains(where: \.isPinned)
+        let preservesHistoryFromPinboard: Bool = {
+            if case .pinboard = container { return targets.contains(where: \.inHistory) }
+            return false
+        }()
+        let alert = Self.makeBulkDeleteAlert(
+            count: targets.count,
+            noUndo: noUndo,
+            preservesPinnedInHistory: preservesPinnedInHistory,
+            preservesHistoryFromPinboard: preservesHistoryFromPinboard
+        )
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        store.delete(items: targets, from: container, permanently: permanently)
+    }
+
+    /// Builds the multi-clip deletion confirmation alert.
+    ///
+    /// Matches Paste's multi-select delete alert (`isDestructive = false`):
+    /// setting `hasDestructiveAction = true` causes AppKit's `NSAlert.layout()`
+    /// to clear the first button's `"\r"` key equivalent, preventing Return
+    /// from confirming the dialog. Keeping it as the default button lets Return
+    /// confirm and Escape cancel.
+    static func makeBulkDeleteAlert(count: Int,
+                                    noUndo: Bool,
+                                    preservesPinnedInHistory: Bool = false,
+                                    preservesHistoryFromPinboard: Bool = false) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = L("Delete %ld Clips?", count)
         #if MAS
-        alert.informativeText = noUndo
+        var info = noUndo
             ? L("This cannot be undone. When iCloud sync is on, these clips are also removed from your other devices.")
             : L("You can undo this with ⌘Z for the next 5 minutes. When iCloud sync is on, these clips are also removed from your other devices.")
         #else
-        alert.informativeText = noUndo
+        var info = noUndo
             ? L("This cannot be undone.")
             : L("You can undo this with ⌘Z for the next 5 minutes.")
         #endif
-        let confirm = alert.addButton(withTitle: L("Delete %ld Clips", targets.count))
-        confirm.hasDestructiveAction = true
+        if preservesPinnedInHistory {
+            info += " " + L("Pinned clips stay on their pinboards.")
+        } else if preservesHistoryFromPinboard {
+            info += " " + L("Clips still in history remain in Clipboard History.")
+        }
+        alert.informativeText = info
+        alert.addButton(withTitle: L("Delete %ld Clips", count))
         alert.addButton(withTitle: L("Cancel"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        store.delete(items: targets, permanently: permanently)
+        return alert
     }
 
     func deleteSelection(containing item: ClipItem) {
@@ -808,7 +839,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Events belonging to a native context menu, editor, alert, or the
         // Settings window must stay with their own responder chain. The bar
         // monitor is only responsible for keys delivered to the panel itself.
-        guard let barWindow = barController?.window,
+        guard NSApp.modalWindow == nil,
+              let barWindow = barController?.window,
               event.window === barWindow else { return event }
 
         // Only while the handle is being dragged: it takes first responder as

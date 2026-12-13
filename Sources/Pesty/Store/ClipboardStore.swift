@@ -172,6 +172,16 @@ final class ClipboardStore {
         if Settings.shared.iCloudSync { startWatching() }
     }
 
+    /// Isolated store rooted at a caller-chosen directory, for unit tests.
+    init(directory: URL) {
+        baseDir = directory
+        imagesDir = directory.appendingPathComponent("images", isDirectory: true)
+        blobsDir = directory.appendingPathComponent("blobs", isDirectory: true)
+        storeURL = directory.appendingPathComponent("store.json")
+        prepareDirectories()
+        load()
+    }
+
     private func prepareDirectories() {
         let fm = FileManager.default
         try? fm.createDirectory(at: imagesDir, withIntermediateDirectories: true,
@@ -255,7 +265,7 @@ final class ClipboardStore {
         let base: [ClipItem]
         switch source {
         case .history:
-            base = items
+            base = items.filter(\.inHistory)
         case .pinboard(let id):
             base = items
                 .filter { $0.list == id }
@@ -304,13 +314,15 @@ final class ClipboardStore {
         }
         // A fresh capture is a new history entry, so it carries no pin. Copying
         // something that is already on a board does not unpin it - the record
-        // that gets bumped to the front keeps its `list`.
+        // that gets bumped to the front keeps its `list` and re-enters history.
         incoming.list = nil
         incoming.pinnedAt = nil
+        incoming.inHistory = true
         if let idx = duplicateIndex(of: incoming) {
             releaseFiles(of: [incoming])
             var existing = items.remove(at: idx)
             existing.createdAt = incoming.createdAt
+            existing.inHistory = true
             existing.refreshDerivedState()
             items.insert(existing, at: 0)
             bumpStripAnimationIfVisible()
@@ -348,6 +360,7 @@ final class ClipboardStore {
         }
         var promoted = items.remove(at: idx)
         promoted.createdAt = date
+        promoted.inHistory = true
         promoted.refreshDerivedState()
         items.insert(promoted, at: 0)
         bumpStripAnimationIfVisible()
@@ -363,7 +376,7 @@ final class ClipboardStore {
     }
 
     func retentionRemovalCount(mode: HistoryRetentionMode, limit: Int, days: Int) -> Int {
-        let pruneable = items.filter { !$0.isPinned }
+        let pruneable = items.filter { $0.inHistory && !$0.isPinned }
         switch mode {
         case .itemCount:
             return max(0, pruneable.count - max(20, limit))
@@ -398,7 +411,7 @@ final class ClipboardStore {
     /// history-limit alert: "Pinned items and Pinboards won't be deleted."
     private func trimHistory() {
         var removed: [ClipItem] = []
-        let pruneable = items.indices.filter { !items[$0].isPinned }
+        let pruneable = items.indices.filter { items[$0].inHistory && !items[$0].isPinned }
         let historyLimit = Settings.shared.historyLimit
         switch Settings.shared.historyRetentionMode {
         case .itemCount:
@@ -438,20 +451,23 @@ final class ClipboardStore {
 
     // MARK: - Deletion
 
-    /// Deletes the record itself, wherever it is being shown.
+    /// Removes the clip from the active collection (`source`), matching Paste's
+    /// context-scoped deletion:
     ///
-    /// A clip is one record that history and at most one board both point at,
-    /// so deleting it from a board has to take it out of history too - this is
-    /// Paste's `delete_item`, which "removes the underlying record for good"
-    /// from both. Unpinning is the separate, non-destructive action
-    /// (`remove_item_from_pinboard`), and it has its own menu item.
+    /// - From Clipboard History: clears `inHistory`. If the clip is not pinned
+    ///   (`list == nil`), the underlying record is deleted; if it is pinned, the
+    ///   record stays intact on its pinboard.
+    /// - From a Pinboard: clears `list` / `pinnedAt`. If the clip is no longer in
+    ///   Clipboard History (`!inHistory`), the underlying record is deleted;
+    ///   otherwise it stays in Clipboard History.
     func delete(_ item: ClipItem, permanently: Bool = false) {
-        delete(items: [item], permanently: permanently)
+        delete(items: [item], from: source, permanently: permanently)
     }
 
     /// A deletion stays undoable for five minutes unless `permanently` is
     /// set for this one (Option was held) or the setting says so for all.
-    func delete(items targets: [ClipItem], permanently: Bool = false) {
+    func delete(items targets: [ClipItem], from container: BarSource? = nil, permanently: Bool = false) {
+        let container = container ?? source
         let ids = Set(targets.map(\.id))
         guard !ids.isEmpty else { return }
         // Captured before removal so repeated deletes walk down the list
@@ -459,13 +475,42 @@ final class ClipboardStore {
         let deletedIndex = visibleItems.firstIndex(where: { ids.contains($0.id) })
         let selectionDeleted = selectedID.map { ids.contains($0) } ?? false
 
-        let placements = Self.placements(of: ids, in: items, container: source)
-        items.removeAll { ids.contains($0.id) }
-        recordTombstones(ids)
-        // The record is gone, so its files can go too - unless the undo stack
-        // is still holding them for a restore.
+        let placements = Self.placements(of: ids, in: items, container: container)
+        guard !placements.isEmpty else { return }
+
+        var nextItems: [ClipItem] = []
+        nextItems.reserveCapacity(items.count)
+        var removed: [ClipItem] = []
+        for var item in items {
+            guard ids.contains(item.id) else {
+                nextItems.append(item)
+                continue
+            }
+            switch container {
+            case .history:
+                item.inHistory = false
+            case .pinboard(let boardID):
+                if item.list == boardID {
+                    item.list = nil
+                    item.pinnedAt = nil
+                }
+            }
+            if !item.inHistory && item.list == nil {
+                removed.append(item)
+            } else {
+                nextItems.append(item)
+            }
+        }
+        items = nextItems
+
+        let removedIDs = removed.map(\.id)
+        if !removedIDs.isEmpty {
+            recordTombstones(removedIDs)
+        }
+        // Only files for records that actually left `items` can be released,
+        // and only when the undo stack is not holding them for a restore.
         if permanently || Settings.shared.deletePermanently {
-            releaseFiles(of: placements.map(\.item))
+            releaseFiles(of: removed)
         }
         // Permanent deletes are not undoable.
         if !permanently && !Settings.shared.deletePermanently {
@@ -489,19 +534,38 @@ final class ClipboardStore {
         scheduleSave()
     }
 
-    /// Erases history, sparing anything pinned.
+    /// Erases Clipboard History, sparing anything pinned.
     ///
-    /// Pinned clips are history entries too, but Paste's erase-history alert
-    /// promises "Pinned items and Pinboards won't be deleted", so they stay -
-    /// on their boards, and in the history list.
+    /// Matches Paste's erase-history behaviour: every item leaves Clipboard
+    /// History (`inHistory = false`), unpinned records are deleted, and pinned
+    /// items stay intact on their pinboards without remaining in history.
     func clearHistory() {
-        let cleared = items.filter { !$0.isPinned }
-        let ids = Set(cleared.map(\.id))
-        items.removeAll { ids.contains($0.id) }
-        selectedID = nil
+        var nextItems: [ClipItem] = []
+        nextItems.reserveCapacity(items.count)
+        var removed: [ClipItem] = []
+        for var item in items {
+            if item.inHistory {
+                item.inHistory = false
+            }
+            if !item.inHistory && item.list == nil {
+                removed.append(item)
+            } else {
+                nextItems.append(item)
+            }
+        }
+        items = nextItems
+        if source == .history {
+            selectedID = nil
+            selectionAnchorID = nil
+        } else if selectedItem == nil {
+            selectFirst()
+        }
         forgetDeletions()
-        recordTombstones(ids)
-        releaseFiles(of: cleared)
+        let removedIDs = removed.map(\.id)
+        if !removedIDs.isEmpty {
+            recordTombstones(removedIDs)
+        }
+        releaseFiles(of: removed)
         reconcileMultiSelection()
         bumpStripAnimationIfVisible()
         scheduleSave()
@@ -510,10 +574,17 @@ final class ClipboardStore {
     private static func placements(of ids: Set<UUID>, in items: [ClipItem],
                                    container: BarSource) -> [ClipPlacement] {
         items.indices.compactMap { index in
-            guard ids.contains(items[index].id) else { return nil }
+            let clip = items[index]
+            guard ids.contains(clip.id) else { return nil }
+            switch container {
+            case .history:
+                guard clip.inHistory else { return nil }
+            case .pinboard(let boardID):
+                guard clip.list == boardID else { return nil }
+            }
             return ClipPlacement(container: container,
                                  index: index,
-                                 item: items[index],
+                                 item: clip,
                                  predecessorID: index > 0 ? items[index - 1].id : nil,
                                  successorID: index + 1 < items.count ? items[index + 1].id : nil)
         }
@@ -547,29 +618,57 @@ final class ClipboardStore {
     }
 
     /// A clip that came back by other means in the meantime (copied again,
-    /// or synced in) is left as it is rather than doubled.
+    /// or synced in) is updated in place rather than doubled.
     private func restore(_ placement: ClipPlacement) -> Bool {
         var item = placement.item
         switch placement.container {
         case .history:
-            // Undoing a real delete restores the record as it was, pin
-            // included: deleting from history removes the clip from its board
-            // too, so bringing it back has to put the pin back as well.
-            break
+            // If the clip survived on a pinboard after being removed from
+            // history, simply re-add its history membership without disturbing
+            // its current board.
+            if let idx = itemIndex(of: item.id) {
+                guard !items[idx].inHistory else { return false }
+                items[idx].inHistory = true
+                return true
+            }
+            if let dupIdx = duplicateIndex(of: item) {
+                let changed = !items[dupIdx].inHistory
+                items[dupIdx].inHistory = true
+                releaseFiles(of: [item])
+                return changed
+            }
+            item.inHistory = true
+            if let boardID = item.list, !pinboards.contains(where: { $0.id == boardID }) {
+                item.list = nil
+                item.pinnedAt = nil
+            }
+            items.insert(item, at: Self.historyInsertionIndex(for: item, in: items))
+            return true
+
         case .pinboard(let boardID):
             guard pinboards.contains(where: { $0.id == boardID }) else {
                 releaseFiles(of: [item])
                 return false
             }
+            // If the clip stayed in history after being removed from the board,
+            // restore its pin pointer in place.
+            if let idx = itemIndex(of: item.id) {
+                guard items[idx].list != boardID else { return false }
+                items[idx].list = boardID
+                items[idx].pinnedAt = item.pinnedAt ?? Date()
+                return true
+            }
+            if let dupIdx = duplicateIndex(of: item) {
+                let changed = items[dupIdx].list != boardID
+                items[dupIdx].list = boardID
+                items[dupIdx].pinnedAt = item.pinnedAt ?? Date()
+                releaseFiles(of: [item])
+                return changed
+            }
             item.list = boardID
+            items.insert(item, at: Self.historyInsertionIndex(for: item, in: items))
+            return true
         }
-        let already = itemIndex(of: item.id) != nil || duplicateIndex(of: item) != nil
-        if already {
-            releaseFiles(of: [item])
-            return false
-        }
-        items.insert(item, at: Self.historyInsertionIndex(for: item, in: items))
-        return true
     }
 
     /// Newest-copied first, which is the order history is read in.
@@ -631,19 +730,33 @@ final class ClipboardStore {
         scheduleSave()
     }
 
-    /// Removes the board, not the clips. Every clip pinned to it goes back to
-    /// being history-only, which is what Paste promises when a pinboard is
-    /// deleted: the items stay in clipboard history.
+    /// Removes the board. Clips that are still in Clipboard History stay in
+    /// history; pinboard-only clips (previously removed from history) are
+    /// removed so no orphaned records are left invisible, matching Paste.
     func deletePinboard(_ id: UUID) {
         guard let i = pinboards.firstIndex(where: { $0.id == id }) else { return }
         if case .pinboard(let cur) = source, cur == id { source = .history }
         pinboards.remove(at: i)
-        recordTombstones([id])
-        for index in items.indices where items[index].list == id {
-            items[index].list = nil
-            items[index].pinnedAt = nil
+        var nextItems: [ClipItem] = []
+        nextItems.reserveCapacity(items.count)
+        var removed: [ClipItem] = []
+        for var item in items {
+            if item.list == id {
+                item.list = nil
+                item.pinnedAt = nil
+            }
+            if !item.inHistory && item.list == nil {
+                removed.append(item)
+            } else {
+                nextItems.append(item)
+            }
         }
+        items = nextItems
+        recordTombstones([id] + removed.map(\.id))
+        releaseFiles(of: removed)
+        if selectedItem == nil { selectFirst() }
         reconcileMultiSelection()
+        bumpStripAnimationIfVisible()
         scheduleSave()
     }
 
@@ -663,12 +776,19 @@ final class ClipboardStore {
         scheduleSave()
     }
 
-    /// Takes the clip off its board. It stays in history.
+    /// Takes the clip off its board. It stays in history if it is still there;
+    /// a pinboard-only clip is removed through the undoable pinboard delete
+    /// path so it does not linger as an unreachable orphan.
     func removeFromPinboard(_ item: ClipItem) {
-        guard let index = itemIndex(of: item.id) else { return }
-        guard items[index].list != nil else { return }
+        guard let index = itemIndex(of: item.id), let boardID = items[index].list else { return }
+        if !items[index].inHistory {
+            delete(items: [items[index]], from: .pinboard(boardID))
+            return
+        }
         items[index].list = nil
         items[index].pinnedAt = nil
+        if selectedItem == nil { selectFirst() }
+        reconcileMultiSelection()
         bumpStripAnimationIfVisible()
         scheduleSave()
     }
@@ -772,7 +892,7 @@ final class ClipboardStore {
         updated.createdAt = Date()
         updated.refreshDerivedState()
         items.remove(at: i)
-        removeContentDuplicates(of: updated)
+        removeContentDuplicates(of: &updated)
         items.insert(updated, at: 0)
 
         retentionPrunedRecordNames.remove(item.id.uuidString)
@@ -788,11 +908,18 @@ final class ClipboardStore {
     /// unique across it rather than within a container: editing a clip until it
     /// matches another one has to leave one record behind, the same way
     /// capturing a duplicate does.
-    private func removeContentDuplicates(of item: ClipItem) {
+    private func removeContentDuplicates(of item: inout ClipItem) {
         let duplicates = items.filter {
             $0.id != item.id && $0.contentHash == item.contentHash && $0.sameContent(as: item)
         }
         guard !duplicates.isEmpty else { return }
+        for dup in duplicates {
+            if dup.inHistory { item.inHistory = true }
+            if item.list == nil, let dupList = dup.list {
+                item.list = dupList
+                item.pinnedAt = dup.pinnedAt
+            }
+        }
         let ids = Set(duplicates.map(\.id))
         items.removeAll { ids.contains($0.id) }
         releaseFiles(of: duplicates)
@@ -1276,14 +1403,15 @@ final class ClipboardStore {
         }
     }
 
-    /// A clip pointing at a board that no longer exists would be invisible in
-    /// both views; fall it back to history instead.
+    /// A clip pointing at a board that no longer exists falls back to history
+    /// if it is in history, or is dropped if it was pinboard-only.
     private static func unpinOrphanedClips(_ clips: inout [ClipItem], boards: [Pinboard]) {
         let boardIDs = Set(boards.map(\.id))
         for i in clips.indices where clips[i].list.map({ !boardIDs.contains($0) }) == true {
             clips[i].list = nil
             clips[i].pinnedAt = nil
         }
+        clips.removeAll { !$0.inHistory && $0.list == nil }
     }
 
     private func scheduleSave() {
@@ -1372,16 +1500,26 @@ final class ClipboardStore {
     func applyRemoteDeletes(ids: [UUID]) {
         guard !ids.isEmpty else { return }
         let set = Set(ids)
-        let removed = items.filter { set.contains($0.id) }
+        var removed = items.filter { set.contains($0.id) }
         items.removeAll { set.contains($0.id) }
         pinboards.removeAll { set.contains($0.id) }
         if case .pinboard(let cur) = source, set.contains(cur) { source = .history }
-        // Clips on a board that just disappeared go back to history rather than
-        // vanishing with it.
-        for index in items.indices where items[index].list.map({ set.contains($0) }) == true {
-            items[index].list = nil
-            items[index].pinnedAt = nil
+        // Clips on a board that just disappeared stay in history if they were
+        // there; pinboard-only clips are dropped with the board.
+        var nextItems: [ClipItem] = []
+        nextItems.reserveCapacity(items.count)
+        for var item in items {
+            if item.list.map({ set.contains($0) }) == true {
+                item.list = nil
+                item.pinnedAt = nil
+            }
+            if !item.inHistory && item.list == nil {
+                removed.append(item)
+            } else {
+                nextItems.append(item)
+            }
         }
+        items = nextItems
         releaseFiles(of: removed)
         if let sel = selectedID, set.contains(sel) { selectFirst() }
         reconcileMultiSelection()
@@ -1405,6 +1543,9 @@ final class ClipboardStore {
 
     private func applyRemoteClip(_ item: ClipItem) {
         let replaced = items.filter { $0.id == item.id }
+        let preservedInHistory: Bool? = replaced.first.flatMap { existing in
+            existing.createdAt == item.createdAt && item.list != nil ? existing.inHistory : nil
+        }
         items.removeAll { $0.id == item.id }
         // Content is unique across the whole table, not per container, so a
         // remote copy of something already held has to collapse into one
@@ -1419,6 +1560,7 @@ final class ClipboardStore {
             releaseFiles(of: [dup])
         }
         var incoming = item
+        if let preservedInHistory { incoming.inHistory = preservedInHistory }
         spill(&incoming)
         items.insert(incoming, at: Self.historyInsertionIndex(for: incoming, in: items))
         retentionPrunedRecordNames.remove(item.id.uuidString)

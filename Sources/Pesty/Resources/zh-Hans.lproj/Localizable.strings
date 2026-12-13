@@ -54,6 +54,8 @@
 "Remove %ld Clips" = "移除 %ld 个剪贴";
 "This cannot be undone." = "此操作无法撤销。";
 "You can undo this with ⌘Z for the next 5 minutes." = "你可以在接下来的 5 分钟内用 ⌘Z 撤销。";
+"Pinned clips stay on their pinboards." = "已固定的剪贴会保留在固定板中。";
+"Clips still in history remain in Clipboard History." = "仍在历史记录中的剪贴会保留在剪贴板历史中。";
 "This cannot be undone. When iCloud sync is on, these clips are also removed from your other devices." = "此操作无法撤销。开启 iCloud 同步时，这些剪贴也会从你的其他设备上移除。";
 "You can undo this with ⌘Z for the next 5 minutes. When iCloud sync is on, these clips are also removed from your other devices." = "你可以在接下来的 5 分钟内用 ⌘Z 撤销。开启 iCloud 同步时，这些剪贴也会从你的其他设备上移除。";
 
